@@ -48,7 +48,7 @@ mlir.ModelFactory = class {
                 return context.set('mlir.text');
             }
         } catch {
-            // continue regardless of error
+            // continue
         }
         return null;
     }
@@ -152,7 +152,7 @@ mlir.Model = class {
             if (module.ops.length > 0 || module.attributes.size > 0) {
                 const name = formatPrefix(module.path, module.symName) || '';
                 const opName = _.RegisteredOperationName.lookup('builtin.module', config.context);
-                const state = new _.OperationState(opName);
+                const state = new _.OperationState(null, opName);
                 state.attributes = module.attributes;
                 state.regions = [{ blocks: [{ operations: module.ops, arguments: [] }] }];
                 const op = _.Operation.create(state);
@@ -188,7 +188,6 @@ mlir.Graph = class {
         this.nodes = [];
         this.metadata = [];
         const tensors = new Map();
-        // Handle function inputs/outputs if function_type exists
         if (func.attributes.has('function_type')) {
             const function_type = func.attributes.get('function_type');
             const args = func.regions && func.regions[0] && func.regions[0].blocks && func.regions[0].blocks[0] && func.regions[0].blocks[0].arguments ? func.regions[0].blocks[0].arguments : [];
@@ -196,7 +195,6 @@ mlir.Graph = class {
             const results = function_type.type.results;
             for (let i = 0; i < inputs.length; i++) {
                 const input = inputs[i];
-                // args[i] is an _.Value with .name set by parseRegion
                 const name = args[i] && args[i].name ? args[i].name : `%arg${i}`;
                 const type = mlir.Utility.valueType(input.type || input);
                 const value = new mlir.Value(name, type, '', null);
@@ -238,7 +236,6 @@ mlir.Graph = class {
                     };
                     const opMetadata = op.name.metadata;
                     const operands = op.operands;
-                    // Find the last variadic operand in metadata (if any) for overflow handling
                     let lastVariadicIndex = -1;
                     let lastVariadicName = null;
                     if (opMetadata && opMetadata.operands) {
@@ -253,13 +250,11 @@ mlir.Graph = class {
                     }
                     for (let i = 0; i < operands.length; i++) {
                         const input = op.operands[i];
-                        // Determine operand name: use metadata if available, or variadic name if past metadata bounds
                         let inputName = null;
                         const isVariadicOverflow = lastVariadicIndex >= 0 && i >= lastVariadicIndex;
                         if (opMetadata && opMetadata.operands && opMetadata.operands[i]) {
                             inputName = opMetadata.operands[i].name;
                         } else if (isVariadicOverflow) {
-                            // Operand index exceeds metadata, use last variadic operand name
                             inputName = lastVariadicName;
                         } else {
                             inputName = input.name || i.toString();
@@ -270,9 +265,7 @@ mlir.Graph = class {
                         const value = values.map(input.name);
                         value.to.push(operation);
                         const arg = { name: input.name, type: input.type };
-                        // Store raw operand
                         operation.operands.push(arg);
-                        // Group variadic operands into inputs for display
                         if (isVariadicOverflow && operation.inputs.length > 0 && operation.inputs[operation.inputs.length - 1].name === inputName) {
                             operation.inputs[operation.inputs.length - 1].value.push(arg);
                         } else {
@@ -280,7 +273,6 @@ mlir.Graph = class {
                         }
                     }
                     const results = op.results;
-                    // Find the last variadic result in metadata (if any) for grouping
                     let lastVariadicResultIndex = -1;
                     let lastVariadicResultName = null;
                     if (opMetadata && opMetadata.results) {
@@ -296,13 +288,11 @@ mlir.Graph = class {
                     for (let i = 0; i < results.length; i++) {
                         const output = results[i];
                         if (!output.name) {
-                            // Skip results without value identifiers
                             continue;
                         }
                         const value = values.map(output.name);
                         value.type = mlir.Utility.valueType(output.type);
                         value.from.push(operation);
-                        // Determine result name: use metadata if available, or variadic name if past metadata bounds
                         let outputName = null;
                         const isVariadicOverflow = lastVariadicResultIndex >= 0 && i >= lastVariadicResultIndex;
                         if (opMetadata && opMetadata.results && opMetadata.results[i]) {
@@ -312,9 +302,7 @@ mlir.Graph = class {
                         } else {
                             outputName = output.name;
                         }
-                        // Store raw result
                         operation.results.push(value);
-                        // Group variadic results into outputs for display
                         if (isVariadicOverflow && operation.outputs.length > 0 && operation.outputs[operation.outputs.length - 1].name === outputName) {
                             operation.outputs[operation.outputs.length - 1].value.push(value);
                         } else {
@@ -328,7 +316,6 @@ mlir.Graph = class {
                 }
             }
         }
-        // Build map of single-use constant tensors to convert to initializers
         const constantMap = new Map();
         const constantTypes = new Set([
             'tosa.const', 'stablehlo.constant', 'arith.constant',
@@ -341,10 +328,11 @@ mlir.Graph = class {
                 op.results.length === 1) {
                 const result = op.results[0];
                 if (result.to && result.to.length === 1) {
+                    if (result.to[0].name.getStringRef().endsWith('.return')) {
+                        continue;
+                    }
                     const valueAttr = op.attributes.get('value') || op.attributes.get('values');
-                    if ((valueAttr instanceof _.DenseElementsAttr || valueAttr instanceof _.DenseResourceElementsAttr) &&
-                        valueAttr.value !== null &&
-                        valueAttr.type && valueAttr.type.toString().startsWith('tensor<')) {
+                    if ((valueAttr instanceof _.DenseElementsAttr || valueAttr instanceof _.DenseResourceElementsAttr) && valueAttr.value !== null && valueAttr.type && valueAttr.type.toString().startsWith('tensor<')) {
                         const type = mlir.Utility.valueType(valueAttr.type);
                         if (type instanceof mlir.TensorType) {
                             constantMap.set(result.name, new mlir.Tensor(type, valueAttr.value));
@@ -354,7 +342,6 @@ mlir.Graph = class {
                 }
             }
         }
-        // Fold torch.constant.* operations with single use into their consumers
         const torchConstantMap = new Map();
         for (const op of operations) {
             const opName = op.name.getStringRef();
@@ -393,7 +380,6 @@ mlir.Graph = class {
                 }
             }
         }
-        // Fold torch.prim.ListConstruct with all constant inputs and single use
         for (const op of operations) {
             if (op.name === 'torch.prim.ListConstruct' &&
                 op.results.length === 1) {
@@ -436,16 +422,15 @@ mlir.Graph = class {
                 }
             }
         }
-        // Find return operation and connect its operands to graph outputs
         const returnOp = operations.find((op) => op.name.getStringRef().endsWith('.return'));
         if (returnOp) {
-            // operands is now a flat array - iterate directly
             for (let i = 0; i < this.outputs.length && i < returnOp.operands.length; i++) {
                 const returnValue = returnOp.operands[i];
                 if (returnValue && typeof returnValue.name === 'string' && returnValue.name.startsWith('%')) {
                     const output = this.outputs[i];
                     const returnType = mlir.Utility.valueType(returnValue.type);
-                    output.value[0] = new mlir.Value(returnValue.name, returnType, '', null);
+                    const initializer = constantMap.get(returnValue.name) || null;
+                    output.value[0] = new mlir.Value(returnValue.name, returnType, '', initializer);
                 }
             }
             returnOp.delete = true;
@@ -480,9 +465,7 @@ mlir.Argument = class {
         this.name = name;
         this.value = value;
         this.type = type;
-        // Normalize common type aliases and accept extended MLIR types
         if (this.type) {
-            // Convert _.Type objects to strings for high-level usage
             const typeStr = this.type instanceof _.Type ? this.type.toString() : this.type;
             switch (typeStr) {
                 case 'i64': case 'si64': this.type = 'int64'; break;
@@ -556,12 +539,10 @@ mlir.Node = class {
         this.attributes = [];
         this.blocks = [];
         torchConstantMap = torchConstantMap || new Map();
-        // Use operandSegmentSizes and metadata to assign semantic names to operands
         const segmentSizes = op.attributes && op.attributes.get('operandSegmentSizes');
         const operandMeta = this.type && this.type.operands;
         const operands = op.inputs || [];
         if (segmentSizes && operandMeta && Array.isArray(segmentSizes) && segmentSizes.length === operandMeta.length) {
-            // Assign semantic names based on segment sizes
             let offset = 0;
             for (let i = 0; i < segmentSizes.length; i++) {
                 const size = segmentSizes[i];
@@ -574,7 +555,6 @@ mlir.Node = class {
                 offset += size;
             }
         }
-        // Group operands by name (for variadic operands like initArgs in scf.for)
         const operandGroups = new Map();
         const operandOrder = [];
         for (const input of operands) {
@@ -589,7 +569,6 @@ mlir.Node = class {
             let argument = null;
             if (inputs.length === 1) {
                 const [input] = inputs;
-                // Check if this is a folded torch constant or list
                 if (Array.isArray(input.value) && input.value.length === 1) {
                     const val = input.value[0];
                     if (val && typeof val.name === 'string' && torchConstantMap.has(val.name)) {
@@ -616,8 +595,6 @@ mlir.Node = class {
                     argument = new mlir.Argument(input.name, input.value, input.type || 'attribute');
                 }
             } else {
-                // Multiple operands with same name - group into single Argument with array of values
-                // Check if all values are folded constants
                 let allConstants = true;
                 const constantValues = [];
                 for (const input of inputs) {
@@ -671,7 +648,7 @@ mlir.Node = class {
                     value = new mlir.Tensor(mlir.Utility.valueType(attr.type), attr.value);
                     type = 'tensor';
                 } else if (attr instanceof _.DenseResourceElementsAttr) {
-                    value = new mlir.Tensor(mlir.Utility.valueType(attr.type), null);
+                    value = new mlir.Tensor(mlir.Utility.valueType(attr.type), attr.value);
                     type = 'tensor';
                 } else if (attr instanceof _.DenseArrayAttr) {
                     value = attr.value;
@@ -753,20 +730,16 @@ mlir.Context = class {
     }
 
     function(name) {
-        // Return cached graph if already constructed
         if (this._graphs.has(name)) {
             return this._graphs.get(name);
         }
-        // If currently constructing this graph, return placeholder to break cycle
         if (this._constructing.has(name)) {
             return { name, type: 'function', nodes: [], inputs: [], outputs: [] };
         }
-        // Try to find by full name first
         if (this._functions.has(name)) {
             const info = this._functions.get(name);
             return this.graph(info.func, name);
         }
-        // Try to find by base name (for callee resolution within same module)
         for (const [fullName, info] of this._functions) {
             if (info.base === name) {
                 if (this._graphs.has(fullName)) {
@@ -818,7 +791,7 @@ mlir.Utility = class {
             case 'f8E5M2FNUZ': return 'float8e5m2fnuz';
             case 'f8E8M0FNU': return 'float8e8m0fnu';
             case 'float8': return 'float8';
-            case 'tf32': return 'tensorfloat32';
+            case 'tf32': return 'tf32';
             case 'i1': return 'int1';
             case 'i2': return 'int2';
             case 'i4': return 'int4';
@@ -841,6 +814,8 @@ mlir.Utility = class {
             case 'b8': return 'int8';
             case 'unk': return 'unk'; // torch dialect unknown dtype
             case '!tf_type.string': return 'string';
+            case '!tosa.mxint8': return 'int8';
+            case '!onnx.String': return 'string';
             default:
                 if (value && value.startsWith('!')) {
                     return value;
@@ -917,7 +892,19 @@ mlir.Utility = class {
                 }
             }
             let dataType = spec.substring(i);
-            const encodingIndex = dataType.indexOf(',');
+            // Find encoding comma, but skip commas inside angle brackets
+            let depth = 0;
+            let encodingIndex = -1;
+            for (let j = 0; j < dataType.length; j++) {
+                if (dataType[j] === '<') {
+                    depth++;
+                } else if (dataType[j] === '>') {
+                    depth--;
+                } else if (dataType[j] === ',' && depth === 0) {
+                    encodingIndex = j;
+                    break;
+                }
+            }
             if (encodingIndex !== -1) {
                 dataType = dataType.substring(0, encodingIndex).trim();
             }
@@ -957,7 +944,8 @@ mlir.Utility = class {
 
 _.OperationState = class {
 
-    constructor(name) {
+    constructor(location, name) {
+        this.location = location;
         this.name = name;
         if (this.name instanceof _.OperationName === false) {
             throw new mlir.Error('Invalid operation name.');
@@ -982,8 +970,8 @@ _.OperationState = class {
     }
 
     addTypes(newTypes) {
-        if (!Array.isArray(newTypes)) {
-            throw new mlir.Error(`Invalid types.`);
+        if (!Array.isArray(newTypes) || !newTypes.every((type) => type instanceof _.Type)) {
+            throw new mlir.Error(`Invalid types '${JSON.stringify(newTypes.filter((type) => type instanceof _.Type === false))}'.`);
         }
         for (const type of newTypes) {
             this.types.push(type);
@@ -1050,7 +1038,7 @@ _.RegisteredOperationName = class extends _.OperationName {
         const index = name.indexOf('.');
         if (index !== -1) {
             const dialectName = name.substring(0, index);
-            const dialect = context.getDialect(dialectName);
+            const dialect = context.getOrLoadDialect(dialectName);
             if (dialect) {
                 return dialect.getOperation(name);
             }
@@ -1090,7 +1078,7 @@ _.Operation = class {
         this.propertiesAttr = state.propertiesAttr;
         this.loc = state.loc;
         this.results = [];
-        if (state.types && Array.isArray(state.types)) {
+        if (Array.isArray(state.types)) {
             for (let i = 0; i < state.types.length; i++) {
                 const result = new _.OpResult(this, i, state.types[i]);
                 this.results.push(result);
@@ -1122,10 +1110,10 @@ _.Operation = class {
 
 _.UnresolvedOperand = class {
 
-    constructor(name, number = 0, location = null) {
+    constructor(location, name, number) {
+        this.location = location;
         this.name = name;
         this.number = number;
-        this.location = location;
     }
 
     toString() {
@@ -1190,7 +1178,7 @@ _.UnitAttr = class extends _.Attribute {
 
 _.IntegerAttr = class extends _.Attribute {
 
-    constructor(value, type) {
+    constructor(type, value) {
         super();
         this.value = value;
         this.type = type;
@@ -1203,7 +1191,7 @@ _.IntegerAttr = class extends _.Attribute {
 
 _.FloatAttr = class extends _.Attribute {
 
-    constructor(value, type) {
+    constructor(type, value) {
         super();
         this.value = value;
         this.type = type;
@@ -1216,9 +1204,21 @@ _.FloatAttr = class extends _.Attribute {
 
 _.SymbolRefAttr = class extends _.Attribute {
 
-    constructor(value) {
+    constructor(rootReference, nestedReferences) {
         super();
-        this.value = value;
+        this.rootReference = rootReference;
+        this.nestedReferences = nestedReferences;
+    }
+
+    get value() {
+        if (this.nestedReferences && this.nestedReferences.length > 0) {
+            return `${this.rootReference}${this.nestedReferences.map((ref) => `::${ref}`).join('')}`;
+        }
+        return this.rootReference;
+    }
+
+    toString() {
+        return this.value;
     }
 };
 
@@ -1231,16 +1231,29 @@ _.DenseElementsAttr = class extends _.Attribute {
     }
 };
 
+_.DenseResourceElementsHandle = class {
+
+    constructor(key, blob = null) {
+        this.key = key;
+        this.blob = blob;
+    }
+};
+
 _.DenseResourceElementsAttr = class extends _.Attribute {
 
-    constructor(handle, type) {
+    constructor(type, handle) {
         super();
-        this.handle = handle;
         this.type = type;
+        this.rawHandle = handle;
+    }
+
+    get value() {
+        return this.rawHandle ? this.rawHandle.blob : null;
     }
 
     toString() {
-        return `dense_resource<${this.handle}>`;
+        const key = this.rawHandle ? this.rawHandle.key : 'unknown';
+        return `dense_resource<${key}>`;
     }
 };
 
@@ -1265,6 +1278,107 @@ _.OpaqueAttr = class extends _.Attribute {
     }
 };
 
+_.AffineMap = class {
+
+    constructor(numResults, str) {
+        this._numResults = numResults;
+        this._str = str;
+    }
+
+    getNumResults() {
+        return this._numResults;
+    }
+
+    toString() {
+        return this._str;
+    }
+
+    static parse(str) {
+        const arrowIdx = str.indexOf('->');
+        if (arrowIdx === -1) {
+            return new _.AffineMap(1, str);
+        }
+        let resultPart = str.substring(arrowIdx + 2).trim();
+        const domainIdx = resultPart.indexOf(', domain:');
+        if (domainIdx !== -1) {
+            resultPart = resultPart.substring(0, domainIdx).trim();
+        }
+        let numResults = 1;
+        if (resultPart.startsWith('(')) {
+            let depth = 0;
+            for (let i = 0; i < resultPart.length; i++) {
+                const ch = resultPart[i];
+                if (ch === '(' || ch === '[') {
+                    depth++;
+                } else if (ch === ')' || ch === ']') {
+                    depth--;
+                    if (depth === 0) {
+                        break;
+                    }
+                } else if (ch === ',' && depth === 1) {
+                    numResults++;
+                }
+            }
+        }
+        return new _.AffineMap(numResults, str);
+    }
+};
+
+_.IndexingMap = class {
+
+    constructor(affineMap) {
+        this._affineMap = affineMap;
+    }
+
+    GetAffineMap() {
+        return this._affineMap;
+    }
+};
+
+_.IndexingMapAttr = class extends _.Attribute {
+
+    constructor(indexingMap) {
+        super();
+        this._indexingMap = indexingMap;
+    }
+
+    get value() {
+        return this.toString();
+    }
+
+    getIndexingMap() {
+        return this._indexingMap;
+    }
+
+    static parse(parser /*, type */) {
+        parser.parseLess();
+        const indexingMap = _.IndexingMapAttr.parseChainOfStringsAsIndexingMap(parser);
+        parser.parseGreater();
+        return new _.IndexingMapAttr(indexingMap);
+    }
+
+    static parseChainOfStringsAsIndexingMap(parser) {
+        let indexingMapStr = '';
+        let str = parser.parseOptionalString();
+        while (str !== null) {
+            indexingMapStr += str;
+            str = parser.parseOptionalString();
+        }
+        return _.IndexingMapAttr.parseIndexingMap(indexingMapStr);
+    }
+
+    static parseIndexingMap(str) {
+        const domainIdx = str.indexOf(', domain:');
+        const mapStr = domainIdx >= 0 ? str.substring(0, domainIdx) : str.replace(/,$/, '');
+        const affineMap = _.AffineMap.parse(mapStr);
+        return new _.IndexingMap(affineMap);
+    }
+
+    toString() {
+        return `#xla.indexing_map<"${this._indexingMap.GetAffineMap().toString()}">`;
+    }
+};
+
 _.ArrayAttr = class extends _.Attribute {
 
     constructor(elements) {
@@ -1278,6 +1392,41 @@ _.ArrayAttr = class extends _.Attribute {
 
     toString() {
         return `${this.elements.map((e) => e && e.toString ? e.toString() : String(e)).join(', ')}`;
+    }
+};
+
+_.DenseI64ArrayAttr = class extends _.Attribute {
+
+    constructor(values) {
+        super();
+        this._values = values; // Array of i64 integers
+    }
+
+    get value() {
+        return this._values;
+    }
+
+    toString() {
+        return `[${this._values.join(', ')}]`;
+    }
+
+    static parse(parser) {
+        // DenseI64ArrayAttr::parse - parses [0, 1, 2] or [0]
+        if (!parser.match('[')) {
+            return null;
+        }
+        parser.expect('[');
+        const values = [];
+        while (!parser.match(']')) {
+            if (parser.match('int') || parser.match('number') || parser.match('-')) {
+                values.push(parser.parseInteger());
+            } else {
+                break;
+            }
+            parser.parseOptionalComma();
+        }
+        parser.expect(']');
+        return new _.DenseI64ArrayAttr(values);
     }
 };
 
@@ -1392,9 +1541,29 @@ _.ConvDimensionNumbersAttr = class extends _.Attribute {
     }
 };
 
+_.StringRef = class {
+
+    constructor(value, position) {
+        this.value = value;
+        this.position = position;
+    }
+
+    data() {
+        return this.position;
+    }
+
+    toString() {
+        return this.value;
+    }
+};
+
 _.Type = class {
 
     constructor(value) {
+        if (value && value instanceof _.RankedTensorType === false && value.startsWith('tensor<')) {
+            // Do not remove. Investigate why RankedTensorType is not getting parsed.
+            throw new mlir.Error(`Invalid type '${value}'.`);
+        }
         this._value = value;
     }
 
@@ -1404,6 +1573,40 @@ _.Type = class {
 
     toString() {
         return this._value;
+    }
+};
+
+_.OpaqueType = class extends _.Type {
+
+    constructor(dialect, symbolData) {
+        super();
+        this.dialect = dialect;
+        this.symbolData = symbolData;
+    }
+
+    toString() {
+        return `!${this.dialect}${this.symbolData}`;
+    }
+};
+
+_.util = {};
+
+_.util.VariantType = class extends _.Type {
+
+    toString() {
+        return '?';
+    }
+};
+
+_.util.ListType = class extends _.Type {
+
+    constructor(elementType) {
+        super();
+        this.elementType = elementType;
+    }
+
+    toString() {
+        return `!util.list<${this.elementType}>`;
     }
 };
 
@@ -1453,10 +1656,6 @@ _.ComplexType = class extends _.Type {
         this.elementType = elementType;
     }
 
-    getElementType() {
-        return this.elementType;
-    }
-
     toString() {
         const elementTypeStr = this.elementType?.toString ? this.elementType.toString() : this.elementType;
         return `complex<${elementTypeStr}>`;
@@ -1470,14 +1669,6 @@ _.RankedTensorType = class extends _.Type {
         this.shape = shape || [];
         this.elementType = elementType;
         this.encoding = encoding;
-    }
-
-    getElementType() {
-        return this.elementType;
-    }
-
-    getShape() {
-        return this.shape;
     }
 
     getNumElements() {
@@ -1498,6 +1689,19 @@ _.RankedTensorType = class extends _.Type {
     }
 };
 
+_.UnrankedTensorType = class extends _.Type {
+
+    constructor(elementType) {
+        super(null);
+        this.elementType = elementType;
+    }
+
+    toString() {
+        const elementTypeStr = this.elementType.toString();
+        return `tensor<*x${elementTypeStr}>`;
+    }
+};
+
 _.VectorType = class extends _.Type {
 
     constructor(shape, elementType, scalableDims) {
@@ -1505,14 +1709,6 @@ _.VectorType = class extends _.Type {
         this.shape = shape || [];
         this.elementType = elementType;
         this.scalableDims = scalableDims || [];
-    }
-
-    getElementType() {
-        return this.elementType;
-    }
-
-    getShape() {
-        return this.shape;
     }
 
     getNumElements() {
@@ -1542,14 +1738,6 @@ _.MemRefType = class extends _.Type {
         this.elementType = elementType;
         this.layout = layout || null;
         this.memorySpace = memorySpace || null;
-    }
-
-    getElementType() {
-        return this.elementType;
-    }
-
-    getShape() {
-        return this.shape;
     }
 
     getNumElements() {
@@ -1583,10 +1771,6 @@ _.UnrankedMemRefType = class extends _.Type {
         super(null);
         this.elementType = elementType;
         this.memorySpace = memorySpace || null;
-    }
-
-    getElementType() {
-        return this.elementType;
     }
 
     toString() {
@@ -1626,38 +1810,15 @@ _.TupleType = class extends _.Type {
     }
 };
 
-_.LLVMFunctionType = class extends _.Type {
-
-    constructor(returnType, params, varArg = false) {
-        super(null);
-        this.returnType = returnType;
-        this.params = params || [];
-        this.varArg = varArg;
-    }
-
-    get inputs() {
-        return this.params;
-    }
-
-    get results() {
-        return this.returnType ? [this.returnType] : [];
-    }
-
-    toString() {
-        const params = this.params.map((t) => t.toString());
-        if (this.varArg) {
-            params.push('...');
-        }
-        const returnType = this.returnType ? this.returnType.toString() : 'void';
-        return `!llvm.func<${returnType} (${params.join(', ')})>`;
-    }
-};
-
 _.SMLoc = class {
 
-    constructor(decoder) {
+    constructor(decoder, position) {
         this.decoder = decoder;
-        this.position = 0;
+        this.position = position || 0;
+    }
+
+    copy() {
+        return new _.SMLoc(this.decoder, this.position);
     }
 
     toString() {
@@ -1726,7 +1887,7 @@ _.Lexer = class {
                     this._position = this._currentPosition;
                     continue;
                 case '/':
-                    if (this._peek() !== '/' && this._peek() !== '*') {
+                    if (this._peek() !== '/') {
                         this._read();
                         return this.getToken('/', '/');
                     }
@@ -1853,14 +2014,11 @@ _.Lexer = class {
         return this.getToken('eof', null);
     }
 
-    resetPointer(offset) {
-        if (offset < 0) {
-            throw new mlir.Error('resetPointer does not support negative offsets.');
+    resetPointer(newPointer) {
+        if (newPointer < 0) {
+            throw new mlir.Error('Invalid negative offset.');
         }
-        this._decoder.position = this._position;
-        for (let i = 0; i < offset; i++) {
-            this._decoder.decode();
-        }
+        this._decoder.position = newPointer;
         this._nextPosition = this._decoder.position;
         this._next = this._decoder.decode();
         this._read();
@@ -1895,27 +2053,12 @@ _.Lexer = class {
 
     lexComment() {
         this._read('/');
-        if (this._current === '/') {
-            while (this._current && this._current !== '\n') {
-                this._read();
-            }
-            return;
+        if (this._current !== '/') {
+            throw new mlir.Error(`Invalid comment.`);
         }
-        // Workaround: Block comments (/* */) are not in MLIR we support them for compatibility with test files that contain documentation
-        if (this._current === '*') {
+        while (this._current && this._current !== '\n') {
             this._read();
-            while (this._current) {
-                if (this._current === '*') {
-                    this._read();
-                    if (this._current === '/') {
-                        this._read();
-                        return;
-                    }
-                }
-                this._read();
-            }
         }
-        throw new mlir.Error(`Invalid comment.`);
     }
 
     lexNumber() {
@@ -2056,8 +2199,6 @@ _.Lexer = class {
                         break;
                     }
                     result += this._read();
-                } else if (this._current === ':' && /[0-9]/.test(this._next)) {
-                    result += this._read();
                 } else {
                     break;
                 }
@@ -2090,10 +2231,26 @@ _.Lexer = class {
     }
 };
 
+_.AsmResourceParser = class {
+
+    constructor(name) {
+        this.name = name;
+    }
+};
+
 _.ParserConfig = class {
 
     constructor(context) {
         this.context = context;
+        this.resourceParsers = new Map();
+    }
+
+    getResourceParser(name) {
+        return this.resourceParsers.get(name);
+    }
+
+    attachResourceParser(parser) {
+        this.resourceParsers.set(parser.name, parser);
     }
 };
 
@@ -2104,8 +2261,9 @@ _.ParserState = class {
         this.defaultDialectStack = ['builtin'];
         this.attributeAliasDefinitions = new Map();
         this.typeAliasDefinitions = new Map();
-        this.lexer = new _.Lexer(decoder);
-        this.curToken = this.lexer.lexToken();
+        this.deferredLocsReferences = [];
+        this.lex = new _.Lexer(decoder);
+        this.curToken = this.lex.lexToken();
     }
 };
 
@@ -2147,7 +2305,8 @@ _.Parser = class {
         };
         while (true) {
             if (this.match('eof')) {
-                break;
+                this.finalize(block);
+                return block;
             }
             if (this.match('#')) {
                 this.parseAttributeAliasDef();
@@ -2164,7 +2323,6 @@ _.Parser = class {
             const op = this.parseOperation();
             block.operations.push(op);
         }
-        return block;
     }
 
     parseAttributeAliasDef() {
@@ -2194,9 +2352,12 @@ _.Parser = class {
     parseFileMetadataDictionary() {
         this.expect('{-#');
         while (!this.match('#-}') && !this.match('eof')) {
-            this.state.curToken = this.state.lexer.lexToken();
+            this.state.curToken = this.state.lex.lexToken();
         }
         this.expect('#-}');
+    }
+
+    finalize(/* block */) {
     }
 
     parseTypeListNoParens() {
@@ -2247,42 +2408,6 @@ _.Parser = class {
         return value;
     }
 
-    parseOptionalSSAUseList(results) {
-        if (!this.match('%')) {
-            return;
-        }
-        do {
-            results.push(this.parseOperand());
-        } while (this.accept(',') && this.match('%'));
-    }
-
-    parseOperandList(delimiter) {
-        delimiter = delimiter || 'none';
-        if (delimiter === 'none') {
-            if (!this.match('%')) {
-                return [];
-            }
-        }
-        const parseOneOperand = () => {
-            if (this.match('%')) {
-                return this.parseOperand();
-            }
-            return null;
-        };
-        return this.parseCommaSeparatedList(delimiter, parseOneOperand);
-    }
-
-    addDefinition(useInfo, value) {
-        const entries = this.getSSAValueEntry(useInfo.name);
-        // Make sure there is a slot for this value.
-        if (entries.length <= useInfo.number) {
-            entries.length = useInfo.number + 1;
-        }
-        // Record this definition for the current scope.
-        entries[useInfo.number] = { value, loc: useInfo.location };
-        this.recordDefinition(useInfo.name);
-    }
-
     parseSuccessors(successors) {
         const parsed = this.parseCommaSeparatedList('square', () => {
             return { label: this.expect('^') };
@@ -2295,14 +2420,6 @@ _.Parser = class {
     parseSymbolName(name, attributes) {
         const value = this.expect('@').substring(1);
         attributes.set(name, new _.StringAttr(value));
-    }
-
-    parseOptionalSymbolName() {
-        if (this.match('@')) {
-            const value = this.expect('@');
-            return value.substring(1);
-        }
-        return null;
     }
 
     parseAttributeDict(attributes) {
@@ -2338,10 +2455,6 @@ _.Parser = class {
                 }
             }
         }
-    }
-
-    parseOptionalLocationSpecifier() {
-        return this.parseLocation();
     }
 
     parseLocation() {
@@ -2381,8 +2494,19 @@ _.Parser = class {
                 }
                 location.value = `loc(${content})`;
             } else if (this.match('#')) {
-                const attr = this.parseExtendedAttr();
-                location.value = `loc(${attr.value})`;
+                // Check if it's a location alias (no dot) or dialect attribute (has dot)
+                const token = this.getToken().value;
+                if (token.includes('.')) {
+                    const attr = this.parseExtendedAttr();
+                    location.value = `loc(${attr.value})`;
+                } else {
+                    const locResult = this.parseLocationAlias();
+                    if (locResult.deferred) {
+                        location.deferred = locResult.deferred;
+                    } else {
+                        location.value = `loc(${locResult.alias})`;
+                    }
+                }
             } else if (this.accept('id', 'unknown')) {
                 location.value = 'loc(unknown)';
             } else if (this.accept('id', 'callsite')) {
@@ -2410,6 +2534,11 @@ _.Parser = class {
 
     parseLocationContent() {
         if (this.match('#')) {
+            // Check if it's a location alias (no dot) or dialect attribute (has dot)
+            const token = this.getToken().value;
+            if (!token.includes('.')) {
+                return this.parseLocationAlias();
+            }
             const attr = this.parseExtendedAttr();
             return { alias: attr.value };
         }
@@ -2466,107 +2595,20 @@ _.Parser = class {
         throw new mlir.Error(`Expected location content, got '${this.getToken().value}' ${this.location()}`);
     }
 
-    parseElementTypeFromPrefix(prefix, dimensions) {
-        if (/^[0-9?]/.test(prefix)) {
-            let i = 0;
-            while (i < prefix.length) {
-                if (prefix[i] === '?') {
-                    dimensions.push('?');
-                    i++;
-                } else if (/[0-9]/.test(prefix[i])) {
-                    let numStr = '';
-                    while (i < prefix.length && /[0-9]/.test(prefix[i])) {
-                        numStr += prefix[i];
-                        i++;
-                    }
-                    dimensions.push(parseInt(numStr, 10));
-                } else {
-                    break;
-                }
-
-                if (i < prefix.length && prefix[i] === 'x') {
-                    i++;
-                } else {
-                    break;
-                }
-            }
-
-            prefix = prefix.substring(i);
+    parseLocationAlias() {
+        const tok = this.getToken();
+        const token = this.expect();
+        const identifier = token.substring(1); // drop_front - remove '#' prefix
+        // If this alias can be resolved, do it now
+        const attr = this.state.attributeAliasDefinitions.get(token);
+        if (attr) {
+            return { alias: attr.value || token };
         }
-        // Handle nested types like memref<4xvector<16xf32>> or tensor<20x20xcomplex<f32>>
-        if (prefix === 'complex') {
-            if (this.accept('<')) {
-                const elementType = this.parseType();
-                this.expect('>');
-                return new _.ComplexType(elementType);
-            }
-        } else if (prefix === 'tensor' || prefix === 'vector' || prefix === 'memref') {
-            if (this.accept('<')) {
-                let isUnranked = false;
-                let nestedDimensions = [];
-                let nestedElementType = null;
-                // Check for unranked: tensor<*x...> or memref<*x...>
-                if (this.accept('*')) {
-                    isUnranked = true;
-                    this.parseXInDimensionList();
-                    nestedElementType = this.parseType();
-                } else {
-                    const nestedDimInfo = this.parseDimensionListRanked();
-                    nestedDimensions = nestedDimInfo.dimensions;
-                    if (nestedDimInfo.elementTypePrefix) {
-                        nestedElementType = this.parseElementTypeFromPrefix(nestedDimInfo.elementTypePrefix, nestedDimensions);
-                        if (!nestedElementType) {
-                            if (this.match('?') || this.match('int')) {
-                                const moreDims = this.parseDimensionListRanked();
-                                nestedDimensions.push(...moreDims.dimensions);
-                                if (moreDims.elementTypePrefix) {
-                                    nestedElementType = this.parseElementTypeFromPrefix(moreDims.elementTypePrefix, nestedDimensions);
-                                } else {
-                                    nestedElementType = this.parseType();
-                                }
-                            } else {
-                                nestedElementType = this.parseType();
-                            }
-                        }
-                    } else {
-                        nestedElementType = this.parseType();
-                    }
-                }
-                // Parse optional extras for memref and tensor (layout, memory space, encoding)
-                const extras = [];
-                while (this.accept(',')) {
-                    const extra = this.parseAttribute();
-                    extras.push(extra);
-                }
-                this.expect('>');
-                let nestedTypeStr = `${prefix}<`;
-                if (isUnranked) {
-                    nestedTypeStr += '*x';
-                } else if (nestedDimensions.length > 0) {
-                    nestedTypeStr += `${nestedDimensions.join('x')}x`;
-                }
-                nestedTypeStr += nestedElementType;
-                for (const extra of extras) {
-                    let extraStr = extra;
-                    if (typeof extra === 'object') {
-                        extraStr = extra.value === undefined ? JSON.stringify(extra) : extra.value;
-                    }
-                    nestedTypeStr += `, ${extraStr}`;
-                }
-                nestedTypeStr += '>';
-                return nestedTypeStr;
-            }
-        }
-        if (prefix === 'index') {
-            return new _.IndexType();
-        }
-        if (/^[fb]f?[0-9]+/.test(prefix)) {
-            return new _.FloatType(prefix);
-        }
-        if (/^[su]?i[0-9]+$/.test(prefix)) {
-            return new _.IntegerType(prefix);
-        }
-        return prefix;
+        // Otherwise, remember this and resolve later.
+        // In the meantime, use a DeferredLoc as a placeholder.
+        const index = this.state.deferredLocsReferences.length;
+        this.state.deferredLocsReferences.push({ loc: tok.loc, identifier });
+        return { deferred: new _.DeferredLoc(index, identifier) };
     }
 
     parseXInDimensionList() {
@@ -2581,230 +2623,91 @@ _.Parser = class {
         }
         // If we had a prefix of 'x' (e.g., 'xf32'), reset lexer to after the 'x'
         if (token.length > 1) {
-            this.state.lexer.resetPointer(1);
+            this.state.lex.resetPointer(this.getToken().loc.position + 1);
         }
-        // Consume the 'x'
-        this.state.curToken = this.state.lexer.lexToken();
+        this.state.curToken = this.state.lex.lexToken();
         return true;
     }
 
-    parseVectorDimensionList() {
-        // Parse vector dimensions with scalable dimension support: vector<4x[8]xf32>
-        const dimensions = [];
-        const scalableDims = [];
-        const parseDim = () => {
-            if (this.accept('[')) {
-                // Scalable dimension: [n]
-                if (this.match('int')) {
-                    dimensions.push(this.parseInteger());
-                    scalableDims.push(true);
-                }
-                this.expect(']');
-                return true;
-            } else if (this.match('int')) {
-                const text = this.getToken().text;
-                if (text && text.length > 1 && text[1] === 'x') {
-                    dimensions.push(0);
-                    scalableDims.push(false);
-                    this.state.lexer.resetPointer(1);
-                    this.state.curToken = this.state.lexer.lexToken();
-                } else {
-                    dimensions.push(this.parseInteger());
-                    scalableDims.push(false);
-                }
-                return true;
-            }
-            return false;
-        };
-        const parseX = () => {
-            if (this.match('id')) {
-                const token = this.getToken().value;
-                if (token === 'x') {
-                    this.expect('id', 'x');
-                    return { consumed: true, elementTypePrefix: null };
-                } else if (token.startsWith('x')) {
-                    this.expect('id');
-                    const rest = token.substring(1);
-                    if (/^[0-9]/.test(rest)) {
-                        let remaining = rest;
-                        while (remaining.length > 0) {
-                            if (/^[0-9]/.test(remaining)) {
-                                let i = 0;
-                                while (i < remaining.length && /[0-9]/.test(remaining[i])) {
-                                    i++;
-                                }
-                                const numPart = remaining.substring(0, i);
-                                dimensions.push(parseInt(numPart, 10));
-                                scalableDims.push(false);
-                                remaining = remaining.substring(i);
-                                if (remaining.startsWith('x')) {
-                                    remaining = remaining.substring(1);
-                                    continue;
-                                }
-                                break;
-                            } else {
-                                return { consumed: true, elementTypePrefix: remaining };
-                            }
-                        }
-                        return { consumed: true, elementTypePrefix: null };
-                    }
-                    return { consumed: true, elementTypePrefix: rest };
-                }
-            }
-            return { consumed: false, elementTypePrefix: null };
-        };
-        while (true) {
-            if (!parseDim()) {
-                break;
-            }
-            const xResult = parseX();
-            if (!xResult.consumed) {
-                break;
-            }
-            if (xResult.elementTypePrefix) {
-                return { dimensions, scalableDims, elementTypePrefix: xResult.elementTypePrefix };
-            }
+    parseIntegerInDimensionList() {
+        const text = this.getToken().text;
+        if (text && text.length > 1 && text[1] === 'x') {
+            const value = 0;
+            this.state.lex.resetPointer(this.getToken().loc.position + 1);
+            this.state.curToken = this.state.lex.lexToken();
+            return value;
         }
-        return { dimensions, scalableDims, elementTypePrefix: null };
+        return this.parseInteger();
     }
 
-    parseDimensionListRanked(allowDynamic, withTrailingX) {
-        allowDynamic = allowDynamic === false ? false : true;
-        withTrailingX = withTrailingX === false ? false : true;
+    parseVectorDimensionList() {
+        const dimensions = [];
+        const scalableDims = [];
+        while (this.match('int') || this.match('[')) {
+            const scalable = this.accept('[');
+            if (this.match('int')) {
+                dimensions.push(this.parseIntegerInDimensionList());
+            }
+            if (scalable) {
+                this.expect(']');
+            }
+            scalableDims.push(scalable);
+            if (!this.parseXInDimensionList()) {
+                break;
+            }
+        }
+        return { dimensions, scalableDims };
+    }
+
+    parseDimensionListRanked(allowDynamic = true, withTrailingX = true) {
         const dimensions = [];
         const parseDim = () => {
-            if (this.accept('[')) {
-                if (this.match('int')) {
-                    dimensions.push(`[${this.expect('int')}]`);
-                }
-                this.expect(']');
-                return true;
-            } else if (allowDynamic && this.match('?')) {
+            if (allowDynamic && this.accept('?')) {
                 dimensions.push('?');
-                this.expect('?');
                 return true;
-            } else if (this.match('int')) {
-                const text = this.getToken().text;
-                if (text && text.length > 1 && text[1] === 'x') {
-                    dimensions.push(0);
-                    this.state.lexer.resetPointer(1);
-                    this.state.curToken = this.state.lexer.lexToken();
-                } else {
-                    dimensions.push(this.parseInteger());
-                }
+            }
+            if (this.match('int')) {
+                dimensions.push(this.parseIntegerInDimensionList());
                 return true;
             }
             return false;
         };
-        const parseX = () => {
-            if (this.match('id')) {
-                const token = this.getToken().value;
-                if (token === 'x') {
-                    this.expect('id', 'x');
-                    return { consumed: true, elementTypePrefix: null };
-                } else if (token.startsWith('x')) {
-                    this.expect('id');
-                    const rest = token.substring(1);
-                    if (/^[0-9]/.test(rest) || (allowDynamic && rest === '?')) {
-                        let remaining = rest;
-                        while (remaining.length > 0) {
-                            if (/^[0-9]/.test(remaining)) {
-                                let i = 0;
-                                while (i < remaining.length && /[0-9]/.test(remaining[i])) {
-                                    i++;
-                                }
-                                const numPart = remaining.substring(0, i);
-                                dimensions.push(parseInt(numPart, 10));
-                                remaining = remaining.substring(i);
-                                if (remaining.startsWith('x')) {
-                                    remaining = remaining.substring(1);
-                                    continue;
-                                }
-                                break;
-                            } else {
-                                return { consumed: true, elementTypePrefix: remaining };
-                            }
-                        }
-                        return { consumed: true, elementTypePrefix: null };
-                    }
-                    return { consumed: true, elementTypePrefix: rest };
-                }
-            }
-            return { consumed: false, elementTypePrefix: null };
-        };
+        const hasDimToken = () => this.match('int') || (allowDynamic && this.match('?'));
         if (withTrailingX) {
-            while (true) {
-                if (!parseDim()) {
+            while (hasDimToken()) {
+                if (!parseDim() || !this.parseXInDimensionList()) {
                     break;
-                }
-                const xResult = parseX();
-                if (!xResult.consumed) {
-                    break;
-                }
-                if (xResult.elementTypePrefix) {
-                    return { dimensions, elementTypePrefix: xResult.elementTypePrefix };
                 }
             }
         } else if (parseDim()) {
             while (this.match('id') && this.getToken().value.startsWith('x')) {
-                const xResult = parseX();
-                if (!xResult.consumed) {
-                    break;
-                }
-                if (xResult.elementTypePrefix) {
-                    return { dimensions, elementTypePrefix: xResult.elementTypePrefix };
-                }
-                if (!this.match('int') && !(allowDynamic && this.match('?'))) {
-                    break;
-                }
-                if (!parseDim()) {
+                if (!this.parseXInDimensionList() || !parseDim()) {
                     break;
                 }
             }
         }
-        return { dimensions, elementTypePrefix: null };
+        return { dimensions };
     }
 
     parseTensorType() {
         this.expect('<');
         let isUnranked = false;
         let dimensions = [];
-        let elementType = null;
-        // Check for unranked tensor: tensor<*xelement_type>
         if (this.accept('*')) {
             isUnranked = true;
             this.parseXInDimensionList();
-            elementType = this.parseType();
         } else {
             const dimInfo = this.parseDimensionListRanked();
             dimensions = dimInfo.dimensions;
-            if (dimInfo.elementTypePrefix) {
-                elementType = this.parseElementTypeFromPrefix(dimInfo.elementTypePrefix, dimensions);
-                if (!elementType) {
-                    if (this.match('?') || this.match('int')) {
-                        const moreDims = this.parseDimensionListRanked();
-                        dimensions.push(...moreDims.dimensions);
-                        if (moreDims.elementTypePrefix) {
-                            elementType = this.parseElementTypeFromPrefix(moreDims.elementTypePrefix, dimensions);
-                        } else {
-                            elementType = this.parseType();
-                        }
-                    } else {
-                        elementType = this.parseType();
-                    }
-                }
-            } else {
-                elementType = this.parseType();
-            }
         }
+        const elementType = this.parseType();
         let encoding = null;
         if (this.accept(',')) {
             encoding = this.parseAttribute();
         }
         this.expect('>');
         if (isUnranked) {
-            const elementTypeStr = elementType instanceof _.Type ? elementType.toString() : elementType;
-            return new _.Type(`tensor<*x${elementTypeStr}>`);
+            return new _.UnrankedTensorType(elementType);
         }
         return new _.RankedTensorType(dimensions, elementType, encoding);
     }
@@ -2813,42 +2716,19 @@ _.Parser = class {
         this.expect('<');
         let isUnranked = false;
         let dimensions = [];
-        let elementType = null;
-        // Check for unranked memref: memref<*xelement_type>
         if (this.accept('*')) {
             isUnranked = true;
             this.parseXInDimensionList();
-            elementType = this.parseType();
         } else {
             const dimInfo = this.parseDimensionListRanked();
             dimensions = dimInfo.dimensions;
-            if (dimInfo.elementTypePrefix) {
-                elementType = this.parseElementTypeFromPrefix(dimInfo.elementTypePrefix, dimensions);
-                if (!elementType) {
-                    if (this.match('?') || this.match('int')) {
-                        const moreDims = this.parseDimensionListRanked();
-                        dimensions.push(...moreDims.dimensions);
-                        if (moreDims.elementTypePrefix) {
-                            elementType = this.parseElementTypeFromPrefix(moreDims.elementTypePrefix, dimensions);
-                        } else {
-                            elementType = this.parseType();
-                        }
-                    } else {
-                        elementType = this.parseType();
-                    }
-                }
-            } else {
-                elementType = this.parseType();
-            }
         }
-        // Parse optional layout and memory space
+        const elementType = this.parseType();
         let layout = null;
         let memorySpace = null;
         while (this.accept(',')) {
             const attr = this.parseAttribute();
             if (layout === null && !isUnranked) {
-                // First attribute could be layout (affine_map) or memory space
-                // Check if it looks like a layout attribute
                 const attrStr = typeof attr === 'object' ? JSON.stringify(attr) : String(attr);
                 if (attrStr.includes('affine_map') || attrStr.includes('strided')) {
                     layout = attr;
@@ -2868,18 +2748,8 @@ _.Parser = class {
 
     parseVectorType() {
         this.expect('<');
-        // Parse dimensions with scalable dimension support
         const dimInfo = this.parseVectorDimensionList();
-        // Parse element type
-        let elementType = null;
-        if (dimInfo.elementTypePrefix) {
-            elementType = this.parseElementTypeFromPrefix(dimInfo.elementTypePrefix, dimInfo.dimensions);
-            if (!elementType) {
-                elementType = this.parseType();
-            }
-        } else {
-            elementType = this.parseType();
-        }
+        const elementType = this.parseType();
         this.expect('>');
         return new _.VectorType(dimInfo.dimensions, elementType, dimInfo.scalableDims);
     }
@@ -2912,10 +2782,8 @@ _.Parser = class {
                 throw new mlir.Error(`Invalid type name '${typeT.name}.`);
             }
             const dialectName = typeT.name.substring(0, index);
-            const dialect = this.context.getDialect(dialectName);
-            if (!dialect) {
-                throw new mlir.Error(`Unsupported dialect '${dialectName}'.`);
-            }
+            const dialect = this.context.getOrLoadDialect(dialectName);
+            this.context.checkDialect(dialect, dialectName, 'custom type');
             return dialect.parseCustomTypeWithFallback(this, typeT.type);
         }
         return this.parseType();
@@ -3039,50 +2907,59 @@ _.Parser = class {
     }
 
     parseExtendedType() {
-        return this.parseExtendedSymbol('!', this.state.typeAliasDefinitions, (dialectName, symbolData) => {
-            const dialect = this.context.getDialect(dialectName);
-            if (!dialect) {
-                throw new mlir.Error(`Unsupported dialect '${dialectName}'.`);
-            }
-            if (symbolData) {
-                return new _.Type(`!${dialectName}${symbolData}`);
-            }
-            const type = dialect.parseType(this, dialectName);
-            if (type) {
+        return this.parseExtendedSymbol(this.state.asmState, this.state.typeAliasDefinitions, (dialectName, symbolData) => {
+            const dialect = this.context.getOrLoadDialect(dialectName);
+            if (dialect) {
+                const curLexerPos = this.getToken().loc.position;
+                this.resetToken(symbolData.data());
+                const customParser = new _.CustomDialectAsmParser(symbolData, this);
+                const type = dialect.parseType(customParser, dialectName);
+                this.resetToken(curLexerPos);
                 return type;
             }
-            throw new mlir.Error(`Invalid type '!${dialectName}' ${this.location()}`);
+            return new _.OpaqueType(dialectName, symbolData);
         });
     }
 
-    parseExtendedSymbol(prefix, aliases, createSymbol) {
-        const token = this.expect(prefix);
-        if (aliases.has(token)) {
-            const alias = aliases.get(token);
-            return alias instanceof _.Type ? alias : new _.Type(alias);
-        }
-        const identifier = token.substring(1);
+    parseExtendedSymbol(asmState, aliases, createSymbol) {
+        const startPos = this.getToken().loc.position;
+        const token = this.expect(); // consumeToken
+        const isType = token.startsWith('!');
+        const identifier = token.substring(1); // drop_front - remove prefix
         const dotIndex = identifier.indexOf('.');
-        const hasTrailingData = this.match('<');
-        const isPrettyName = dotIndex !== -1;
-        if (!hasTrailingData && !isPrettyName) {
-            throw new mlir.Error(`Undefined symbol alias '${identifier}' ${this.location()}`);
-        }
-        let dialectName = null;
-        let symbolData = null;
-        if (isPrettyName) {
+        let dialectName = identifier;
+        let symbolData = '';
+        if (dotIndex !== -1) {
             dialectName = identifier.substring(0, dotIndex);
-            const typeName = identifier.substring(dotIndex + 1);
-            if (hasTrailingData) {
-                symbolData = `.${typeName}${this.skip('<')}`;
-            } else if (typeName) {
-                symbolData = `.${typeName}`;
-            }
-        } else {
-            // Verbose form: !dialect<...>
-            dialectName = identifier;
-            symbolData = this.skip('<');
+            symbolData = identifier.substring(dotIndex + 1);
         }
+        const isPrettyName = symbolData.length > 0;
+        const hasTrailingData = this.match('<');
+        if (!hasTrailingData && !isPrettyName) {
+            if (!aliases.has(token)) {
+                throw new mlir.Error(`Undefined symbol alias '${identifier}' ${this.location()}`);
+            }
+            if (asmState) {
+                if (isType) {
+                    asmState.addTypeAliasUses(identifier);
+                } else {
+                    asmState.addAttrAliasUses(identifier);
+                }
+            }
+            return aliases.get(token);
+        }
+        if (hasTrailingData) {
+            if (this.match('<')) {
+                symbolData += this.skip('<');
+            } else if (this.match('(')) {
+                symbolData += this.skip('(');
+            }
+            if (!isPrettyName) {
+                symbolData = symbolData.slice(1, -1);
+            }
+        }
+        const posOffset = dotIndex === -1 ? dialectName.length : dotIndex;
+        symbolData = new _.StringRef(symbolData, startPos + 1 + posOffset + 1);
         return createSymbol(dialectName, symbolData);
     }
 
@@ -3147,31 +3024,34 @@ _.Parser = class {
         return results;
     }
 
-    parseSSAUse(allowResultNumber = true) {
-        const name = this.expect('%');
-        let number = 0;
-        if (this.match('#')) {
-            if (!allowResultNumber) {
-                throw new mlir.Error(`Result number not allowed in argument list ${this.location()}`);
-            }
-            const value = this.expect('#');
-            number = parseInt(value, 10);
-            if (isNaN(number)) {
-                throw new mlir.Error(`Invalid SSA value result number '${value}' ${this.location()}`);
+    parseFloatAttr(type = null, isNegative = false) {
+        const val = this.expect();
+        if (!type) {
+            if (this.accept(':')) {
+                type = this.parseType();
+            } else {
+                type = new _.FloatType('f64');
             }
         }
-        return new _.UnresolvedOperand(name, number, null);
-    }
-
-    parseOperand(allowResultNumber = true) {
-        return this.parseSSAUse(allowResultNumber);
-    }
-
-    parseOptionalOperand(allowResultNumber = true) {
-        if (this.match('%')) {
-            return this.parseOperand(allowResultNumber);
+        if (type instanceof _.FloatType === false) {
+            throw new mlir.Error(`Floating point value not valid for specified type ${this.location()}`);
         }
-        return null;
+        return new _.FloatAttr(type, isNegative ? -val : val);
+    }
+
+    parseDecOrHexAttr(type = null, isNegative = false) {
+        const val = this.expect();
+        if (!type) {
+            if (this.accept(':')) {
+                type = this.parseType();
+            } else {
+                type = new _.IntegerType('i64');
+            }
+        }
+        if (type instanceof _.FloatType) {
+            return new _.FloatAttr(type, isNegative ? -val : val);
+        }
+        return new _.IntegerAttr(type, isNegative ? -val : val);
     }
 
     parseAttribute(type = null) {
@@ -3222,11 +3102,7 @@ _.Parser = class {
             return new _.DictionaryAttr(attributes);
         }
         if (this.match('#')) {
-            const attr = this.parseExtendedAttr();
-            if (!type && this.accept(':')) {
-                attr.type = this.parseType();
-            }
-            return attr;
+            return this.parseExtendedAttr(type);
         }
         const parseType = (type, defaultType) => {
             if (type) {
@@ -3235,14 +3111,10 @@ _.Parser = class {
             return this.accept(':') ? this.parseType() : defaultType;
         };
         if (this.match('float')) {
-            const value = this.expect();
-            type = parseType(type, new _.FloatType('f64'));
-            return new _.TypedAttr(value, type);
+            return this.parseFloatAttr(type, false);
         }
         if (this.match('int')) {
-            const value = this.expect();
-            type = parseType(type, new _.IntegerType('i64'));
-            return new _.TypedAttr(value, type);
+            return this.parseDecOrHexAttr(type, false);
         }
         if (this.match('keyword', '-')) {
             this.expect();
@@ -3252,9 +3124,7 @@ _.Parser = class {
                 return new _.TypedAttr(value, type);
             }
             if (this.match('float')) {
-                const value = `-${this.expect()}`;
-                type = parseType(type, new _.FloatType('f64'));
-                return new _.TypedAttr(value, type);
+                return this.parseFloatAttr(type, true);
             }
             throw new mlir.Error(`Expected integer or float after '-' ${this.location()}`);
         }
@@ -3276,20 +3146,18 @@ _.Parser = class {
             return new _.TypedAttr(value, type);
         }
         if (this.match('@')) {
-            const value = this.parseOptionalSymbolName();
+            const nameStr = this.expect('@').substring(1);
             // Handle scoped/nested symbol references like @module::@function
-            let fullSymbol = value;
+            const nestedRefs = [];
             while (this.accept('::')) {
                 if (this.match('@')) {
-                    const nested = this.parseOptionalSymbolName();
-                    if (nested) {
-                        fullSymbol += `::@${nested}`;
-                    }
+                    const nested = this.accept('@').substring(1);
+                    nestedRefs.push(nested);
                 } else {
                     break;
                 }
             }
-            return new _.SymbolRefAttr(fullSymbol);
+            return new _.SymbolRefAttr(nameStr, nestedRefs);
         }
         if (this.match('id', 'unit')) {
             this.expect('id');
@@ -3335,18 +3203,34 @@ _.Parser = class {
         throw new mlir.Error(`Unexpected attribute token '${this.getToken().value}' ${this.location()}`);
     }
 
-    parseExtendedAttr() {
-        const name = this.expect('#');
-        if (!name.includes('.') && this.state.attributeAliasDefinitions.has(name)) {
-            return this.state.attributeAliasDefinitions.get(name);
-        }
-        let symbolData = '';
-        if (this.match('<')) {
-            symbolData = this.skip('<');
-        } else if (this.match('(')) {
-            symbolData = this.skip('(');
-        }
-        return new _.OpaqueAttr(name, symbolData, null);
+    parseExtendedAttr(type = null) {
+        const attr = this.parseExtendedSymbol(this.state.asmState, this.state.attributeAliasDefinitions, (dialectName, symbolData) => {
+            let attrType = type;
+            if (this.accept(':')) {
+                attrType = this.parseType();
+                if (!attrType) {
+                    return new _.Attribute();
+                }
+            }
+            const dialect = this.context.getOrLoadDialect(dialectName);
+            if (dialect) {
+                const curLexerPos = this.getToken().loc.position;
+                this.resetToken(symbolData.data());
+                const customParser = new _.CustomDialectAsmParser(symbolData, this);
+                const attr = dialect.parseAttribute(customParser, attrType);
+                this.resetToken(curLexerPos);
+                if (attr) {
+                    return attr;
+                }
+            }
+            return new _.OpaqueAttr(`#${dialectName}`, symbolData, attrType);
+        });
+        return attr;
+    }
+
+    parseResourceHandle(/* dialect */) {
+        const name = this.expect();
+        return name;
     }
 
     parseDenseElementsAttr(attrType) {
@@ -3366,14 +3250,15 @@ _.Parser = class {
     parseDenseResourceElementsAttr(attrType) {
         this.expect('id', 'dense_resource');
         this.expect('<');
-        const handle = this.expect();
+        const rawHandle = this.parseResourceHandle(this.context.getLoadedDialect('builtin'));
         this.expect('>');
         let type = attrType;
         if (!type) {
             this.expect(':');
             type = this.parseType();
         }
-        return new _.DenseResourceElementsAttr(handle, type);
+        const handle = new _.DenseResourceElementsHandle(rawHandle);
+        return new _.DenseResourceElementsAttr(type, handle);
     }
 
     parseDenseArrayAttr(/* attrType */) {
@@ -3446,16 +3331,7 @@ _.Parser = class {
     }
 
     parseElementsLiteralType(type) {
-        // deferType: true means type is parsed separately (assembly format)
-        if (type && type.deferType) {
-            return null;
-        }
-        // If type is null or a string, parse the `: type` suffix from input.
-        // Concrete type objects (_.Type instances) are used directly.
-        // Note: ElementsAttr constraints (I32ElementsAttr, etc.) are registered as
-        // custom attributes that call parseAttribute() with no type, so they never
-        // reach here with constraint objects - they use the null path.
-        if (!type || typeof type === 'string') {
+        if (!type) {
             this.expect(':');
             return this.parseType();
         }
@@ -3518,12 +3394,21 @@ _.Parser = class {
         return this.expect('string');
     }
 
+    parseOptionalVerticalBar() {
+        return this.accept('|');
+    }
+
     parseOptionalString() {
         return this.accept('string');
     }
 
     getToken() {
         return this.state.curToken;
+    }
+
+    resetToken(tokPos) {
+        this.state.lex.resetPointer(tokPos);
+        this.state.curToken = this.state.lex.lexToken();
     }
 
     match(kind, value) {
@@ -3539,12 +3424,12 @@ _.Parser = class {
         if (value && token.value !== value) {
             throw new mlir.Error(`Expected token with value '${value}', but got '${token.value}' ${this.location()}`);
         }
-        this.state.curToken = this.state.lexer.lexToken();
+        this.state.curToken = this.state.lex.lexToken();
         // This keeps lexer correct (separate tokens) while providing convenient API
         // Check token.kind (not kind arg) to handle both expect('%') and expect() after match('%')
         if (token.kind === '%' && this.match('#')) {
             const hashToken = this.state.curToken;
-            this.state.curToken = this.state.lexer.lexToken();
+            this.state.curToken = this.state.lex.lexToken();
             return token.value + hashToken.value;
         }
         return token.value;
@@ -3664,21 +3549,80 @@ _.OperationParser = class extends _.Parser {
         ]);
     }
 
-    parseOperation() {
-        const resultIDs = [];
-        if (this.match('%')) {
-            const parseNextResult = () => {
-                const name = this.parseOperand().name;
-                const index = name.indexOf(':');
-                if (index === -1) {
-                    resultIDs.push({ name });
-                } else {
-                    const id = name.substring(0, index);
-                    const length = parseInt(name.substring(index + 1), 10);
-                    for (let i = 0; i < length; i++) {
-                        resultIDs.push({ name: `${id}#${i}` });
+    finalize(block) {
+        // Resolve the locations of any deferred operations.
+        const attributeAliases = this.state.attributeAliasDefinitions;
+        const deferredRefs = this.state.deferredLocsReferences;
+        const resolveLocation = (obj) => {
+            if (!obj || typeof obj !== 'object') {
+                return;
+            }
+            if (obj.deferred && obj.deferred instanceof _.DeferredLoc) {
+                const locInfo = deferredRefs[obj.deferred.index];
+                const identifier = `#${locInfo.identifier}`;
+                const attr = attributeAliases.get(identifier);
+                if (!attr) {
+                    throw new mlir.Error(`Operation location alias '${locInfo.identifier}' was never defined`);
+                }
+                delete obj.deferred;
+                obj.alias = attr.value || identifier;
+            }
+            if (obj.callee) {
+                resolveLocation(obj.callee);
+            }
+            if (obj.caller) {
+                resolveLocation(obj.caller);
+            }
+            if (obj.locations && Array.isArray(obj.locations)) {
+                for (const loc of obj.locations) {
+                    resolveLocation(loc);
+                }
+            }
+        };
+        const walk = (operations) => {
+            for (const op of operations) {
+                if (op.loc) {
+                    resolveLocation(op.loc);
+                }
+                if (op.body && op.body.blocks) {
+                    for (const blk of op.body.blocks) {
+                        if (blk.loc) {
+                            resolveLocation(blk.loc);
+                        }
+                        if (blk.arguments) {
+                            for (const arg of blk.arguments) {
+                                if (arg.loc) {
+                                    resolveLocation(arg.loc);
+                                }
+                            }
+                        }
+                        if (blk.operations) {
+                            walk(blk.operations);
+                        }
                     }
                 }
+            }
+        };
+        walk(block.operations);
+    }
+
+    parseOperation() {
+        const loc = this.getToken().loc.copy();
+        const resultIDs = [];
+        let numExpectedResults = 0;
+        if (this.match('%')) {
+            const parseNextResult = () => {
+                const name = this.expect('%');
+                let expectedSubResults = 1;
+                if (this.accept(':')) {
+                    const val = parseInt(this.expect('int'), 10);
+                    if (!Number.isInteger(val) || val < 1) {
+                        throw new mlir.Error(`Expected named operation to have at least 1 result ${this.location()}`);
+                    }
+                    expectedSubResults *= val;
+                }
+                resultIDs.push([name, expectedSubResults, null]);
+                numExpectedResults += expectedSubResults;
                 return true;
             };
             this.parseCommaSeparatedList('none', parseNextResult);
@@ -3690,31 +3634,37 @@ _.OperationParser = class extends _.Parser {
         } else if (this.match('string')) {
             op = this.parseGenericOperation();
         } else {
-            throw new mlir.Error(`Unexpected operation name '${this.getToken().value}' ${this.location()}`);
+            throw new mlir.Error(`${this.match('eof') ? 'Unexpected end of input' : `Unexpected operation name '${this.getToken().value}'`} ${this.location()}`);
         }
         if (!op) {
             throw new mlir.Error(`Failed to parse operation ${this.location()}`);
         }
-        for (let i = 0; i < resultIDs.length && i < op.results.length; i++) {
-            const resultID = resultIDs[i];
-            const result = op.results[i];
-            if (result.name) {
-                throw new mlir.Error(`Result '${result.name}' already has name ${this.location()}`);
+        if (resultIDs.length > 0 && op.results.length !== numExpectedResults) {
+            throw new mlir.Error(`Operation '${op.name.getStringRef()}' defines '${op.results.length}' results but was provided '${numExpectedResults}' to bind ${loc.toString()}`);
+        }
+        let index = 0;
+        for (const resIt of resultIDs) {
+            for (let subRes = 0; subRes < resIt[1]; subRes++) {
+                const result = op.results[index++];
+                if (result.name) {
+                    throw new mlir.Error(`Result '${result.name}' already has name ${this.location()}`);
+                }
+                // Workaround: Visualization-specific addition is to store name on result for display
+                result.name = subRes === 0 ? resIt[0] : `${resIt[0]}.${subRes}`;
+                this.addDefinition(new _.UnresolvedOperand(resIt[2], resIt[0], subRes), result);
             }
-            // Workaround: Visualization-specific addition is to store name on result for display
-            result.name = resultID.name;
-            this.addDefinition({ name: resultID.name, number: 0 }, result);
         }
         return op;
     }
 
     parseCustomOperation(resultIDs) {
+        const opLoc = this.getToken().loc.copy();
         const opNameInfo = this.parseCustomOperationName();
-        const opState = new _.OperationState(opNameInfo);
+        const opState = new _.OperationState(opLoc, opNameInfo);
         delete opNameInfo.identifier; // Workaround
         const defaultDialect = (opNameInfo && opNameInfo.metadata && opNameInfo.metadata.defaultDialect) || '';
         this.state.defaultDialectStack.push(defaultDialect);
-        const customParser = new _.CustomOpAsmParser(this.state, resultIDs, this);
+        const customParser = new _.CustomOpAsmParser(resultIDs, this);
         if (!opNameInfo.dialect.parseOperation(customParser, opState)) {
             this.state.defaultDialectStack.pop();
             throw new mlir.Error(`Unsupported custom operation '${opState.identifier}' ${this.location()}`);
@@ -3755,16 +3705,13 @@ _.OperationParser = class extends _.Parser {
             throw new mlir.Error(`No dialect found '${opName}' ${this.location()}`);
         }
         const dialectName = opName.substring(0, index);
-        const dialect = this.context.getDialect(dialectName);
-        if (!dialect) {
-            throw new mlir.Error(`Unsupported dialect '${dialectName}'.`);
-        }
+        const dialect = this.context.getOrLoadDialect(dialectName);
+        this.context.checkDialect(dialect, dialectName, 'operation');
         // Normalize operation name to canonical dialect name for metadata lookup
         // (e.g., spv.Load -> spirv.Load when dialect.name is spirv)
         opName = dialectName === dialect.name ? opName : opName.replace(`${dialectName}.`, `${dialect.name}.`);
         const name = _.RegisteredOperationName.lookup(opName, this.context);
         if (!name) {
-            // Do not remove and address the underlying root cause.
             throw new mlir.Error(`Unsupported operation '${opName}'.`);
         }
         name.identifier = identifier; // Workaround
@@ -3772,13 +3719,14 @@ _.OperationParser = class extends _.Parser {
     }
 
     parseGenericOperation() {
+        const srcLocation = this.getToken().loc.copy();
         const name = this.expect('string');
         let opName = _.RegisteredOperationName.lookup(name, this.context);
         if (!opName) {
             opName = new _.OperationName(null, name);
         }
         opName.identifier = name; // Workaround
-        const state = new _.OperationState(opName);
+        const state = new _.OperationState(srcLocation, opName);
         this.parseGenericOperationAfterOpName(state);
         return _.Operation.create(state);
     }
@@ -3823,7 +3771,6 @@ _.OperationParser = class extends _.Parser {
     }
 
     pushSSANameScope(isIsolated) {
-        // Push back a new name definition scope.
         if (isIsolated) {
             this.isolatedNameScopes.push(new _.IsolatedSSANameScope());
         }
@@ -3831,8 +3778,6 @@ _.OperationParser = class extends _.Parser {
     }
 
     popSSANameScope() {
-        // Pop the next nested namescope. If there is only one internal namescope,
-        // just pop the isolated scope.
         const currentNameScope = this.isolatedNameScopes[this.isolatedNameScopes.length - 1];
         if (currentNameScope.definitionsPerScope.length === 1) {
             this.isolatedNameScopes.pop();
@@ -3841,21 +3786,49 @@ _.OperationParser = class extends _.Parser {
         }
     }
 
-    // Record that a definition was added at the current scope.
+    addDefinition(useInfo, value) {
+        const entries = this.getSSAValueEntry(useInfo.name);
+        if (entries.length <= useInfo.number) {
+            entries.length = useInfo.number + 1;
+        }
+        entries[useInfo.number] = { value, loc: useInfo.location };
+        this.recordDefinition(useInfo.name);
+    }
+
     recordDefinition(def) {
         this.isolatedNameScopes[this.isolatedNameScopes.length - 1].recordDefinition(def);
     }
 
-    // Get the value entry for the given SSA name.
-    getSSAValueEntry(name) {
-        const scope = this.isolatedNameScopes[this.isolatedNameScopes.length - 1];
-        if (!scope.values.has(name)) {
-            scope.values.set(name, []);
+    parseOptionalSSAUseList(results) {
+        if (!this.match('%')) {
+            return;
         }
-        return scope.values.get(name);
+        this.parseCommaSeparatedList('none', () => {
+            const result = this.parseSSAUse();
+            results.push(result);
+        });
+    }
+
+    parseSSAUse(allowResultNumber = true) {
+        const name = this.expect('%');
+        let number = 0;
+        if (this.match('#')) {
+            if (!allowResultNumber) {
+                throw new mlir.Error(`Result number not allowed in argument list ${this.location()}`);
+            }
+            const value = this.expect('#');
+            number = parseInt(value, 10);
+            if (isNaN(number)) {
+                throw new mlir.Error(`Invalid SSA value result number '${value}' ${this.location()}`);
+            }
+        }
+        return new _.UnresolvedOperand(null, name, number);
     }
 
     resolveSSAUse(unresolvedOperand, type) {
+        if (type !== null && type instanceof _.Type === false) {
+            throw new mlir.Error(`Type expected instead of '${type}'.`);
+        }
         if (unresolvedOperand instanceof _.UnresolvedOperand) {
             const entries = this.getSSAValueEntry(unresolvedOperand.name);
             if (unresolvedOperand.number < entries.length && entries[unresolvedOperand.number]) {
@@ -3872,7 +3845,19 @@ _.OperationParser = class extends _.Parser {
             entries[unresolvedOperand.number] = { value, loc: unresolvedOperand.location };
             return value;
         }
+        // Handle literal operands (e.g., integer literals for buildable types)
+        if (unresolvedOperand && unresolvedOperand.literal) {
+            return new _.Value(unresolvedOperand.name, type);
+        }
         throw new mlir.Error(`UnresolvedOperand expected, got '${JSON.stringify(unresolvedOperand)}' ${this.location()}`);
+    }
+
+    getSSAValueEntry(name) {
+        const scope = this.isolatedNameScopes[this.isolatedNameScopes.length - 1];
+        if (!scope.values.has(name)) {
+            scope.values.set(name, []);
+        }
+        return scope.values.get(name);
     }
 
     parseBlock(block) {
@@ -3887,7 +3872,7 @@ _.OperationParser = class extends _.Parser {
             }
             if (this.accept('(')) {
                 while (!this.accept(')') && !this.match('^')) {
-                    const value = this.parseOperand().name;
+                    const value = this.expect('%');
                     this.expect(':');
                     const type = this.parseType();
                     const arg = { value, type };
@@ -3958,7 +3943,7 @@ _.OperationParser = class extends _.Parser {
             }
             if (this.accept('(')) {
                 while (!this.accept(')')) {
-                    const value = this.parseOperand().name;
+                    const value = this.expect('%');
                     this.expect(':');
                     const type = this.parseType();
                     const arg = { value, type };
@@ -3991,14 +3976,20 @@ _.OperationParser = class extends _.Parser {
 
 _.AsmParser = class extends _.Parser {
 
+    getNameLoc() {
+        return this.nameLoc;
+    }
+
     parseKeyword(keyword) {
         this.expect('id', keyword);
     }
 
     parseOptionalKeyword(allowedValues) {
-        if (this.match('id')) {
-            if (allowedValues === undefined || allowedValues.some((v) => this.getToken().value === v)) {
-                return this.expect('id');
+        if (this.match('id') || this.match('inttype')) {
+            const value = this.getToken().value;
+            if (allowedValues === undefined || allowedValues.some((v) => v === value)) {
+                this.expect();
+                return value;
             }
         }
         return null;
@@ -4042,6 +4033,10 @@ _.AsmParser = class extends _.Parser {
         return [];
     }
 
+    parseArrow() {
+        this.expect('->');
+    }
+
     parseOptionalArrow() {
         return this.accept('->');
     }
@@ -4054,7 +4049,6 @@ _.AsmParser = class extends _.Parser {
         return this.accept('=');
     }
 
-    // Brace parsing methods (matching reference implementation)
     parseLBrace() {
         this.expect('{');
     }
@@ -4071,7 +4065,6 @@ _.AsmParser = class extends _.Parser {
         return this.accept('}');
     }
 
-    // Comma parsing methods (matching reference implementation)
     parseComma() {
         this.expect(',');
     }
@@ -4080,7 +4073,6 @@ _.AsmParser = class extends _.Parser {
         return this.accept(',');
     }
 
-    // Additional common parsing methods
     parseLParen() {
         this.expect('(');
     }
@@ -4147,6 +4139,18 @@ _.AsmParser = class extends _.Parser {
         if (this.accept('id', 'attributes')) {
             this.parseAttributeDict(attributes);
         }
+    }
+
+    parseOptionalSymbolName() {
+        if (this.match('@')) {
+            const value = this.expect('@');
+            return value.substring(1);
+        }
+        return null;
+    }
+
+    parseOptionalLocationSpecifier() {
+        return this.parser.parseLocation();
     }
 };
 
@@ -4303,6 +4307,50 @@ _.OpAsmParser = class extends _.AsmParser {
             attributes.set('sym_visibility', value);
         }
     }
+
+    parseOperands(operands) {
+        this.parseCommaSeparatedList('none', () => {
+            operands.push(this.parseOperand());
+        });
+    }
+
+    parseShapedResultList(operands, operandTypes, resultTypes, tiedOperands) {
+        const tiedOperandIndices = [];
+        do {
+            let type = null;
+            let tiedOperandIndex = -1;
+            const tiedResult = this.parseOptionalOperand();
+            if (tiedResult) {
+                tiedOperandIndex = this.findTiedOperand(tiedResult, operands);
+                if (this.accept('id', 'as')) {
+                    type = this.parseType();
+                } else if (tiedOperandIndex >= 0 && tiedOperandIndex < operandTypes.length) {
+                    type = operandTypes[tiedOperandIndex];
+                }
+            } else {
+                type = this.parseType();
+            }
+            if (this.match('{')) {
+                this.skip('{');
+            }
+            if (type) {
+                resultTypes.push(type);
+            }
+            tiedOperandIndices.push(tiedOperandIndex);
+        } while (this.parseOptionalComma());
+        if (tiedOperands && tiedOperandIndices.length > 0) {
+            tiedOperands.push(...tiedOperandIndices);
+        }
+    }
+
+    findTiedOperand(tiedResult, operands) {
+        for (let i = 0; i < operands.length; i++) {
+            if (operands[i].name === tiedResult.name && operands[i].number === tiedResult.number) {
+                return i;
+            }
+        }
+        return -1;
+    }
 };
 
 _.OpAsmParser.Argument = class {
@@ -4325,10 +4373,11 @@ _.OpAsmParser.Argument = class {
 
 _.CustomOpAsmParser = class extends _.OpAsmParser {
 
-    constructor(state, resultIDs, parser) {
-        super(state);
+    constructor(resultIDs, parser) {
+        super(parser.state);
         this.resultIDs = resultIDs || [];
         this.parser = parser;
+        this.nameLoc = parser.getToken().loc.copy();
     }
 
     parseOperation() {
@@ -4341,7 +4390,7 @@ _.CustomOpAsmParser = class extends _.OpAsmParser {
 
     getResultName(index) {
         if (index < this.resultIDs.length) {
-            return this.resultIDs[index].name;
+            return this.resultIDs[index][0];
         }
         return null;
     }
@@ -4383,6 +4432,33 @@ _.CustomOpAsmParser = class extends _.OpAsmParser {
 
     parseRegion(region, entryArguments, enableNameShadowing) {
         return this.parser.parseRegion(region, entryArguments, enableNameShadowing);
+    }
+
+    parseOperand(allowResultNumber = true) {
+        return this.parser.parseSSAUse(allowResultNumber);
+    }
+
+    parseOptionalOperand(allowResultNumber = true) {
+        if (this.match('%')) {
+            return this.parseOperand(allowResultNumber);
+        }
+        return null;
+    }
+
+    parseOperandList(delimiter) {
+        delimiter = delimiter || 'none';
+        if (delimiter === 'none') {
+            if (!this.match('%')) {
+                return [];
+            }
+        }
+        const parseOneOperand = () => {
+            if (this.match('%')) {
+                return this.parseOperand();
+            }
+            return null;
+        };
+        return this.parseCommaSeparatedList(delimiter, parseOneOperand);
     }
 
     resolveOperand(operand, type, result) {
@@ -4429,6 +4505,19 @@ _.CustomOpAsmParser = class extends _.OpAsmParser {
 
     parseCustomOperationName() {
         return this.parser.parseCustomOperationName();
+    }
+};
+
+_.DialectAsmParser = class extends _.AsmParser {
+};
+
+_.CustomDialectAsmParser = class extends _.DialectAsmParser {
+
+    constructor(fullSpec, parser) {
+        super(parser.state);
+        this.fullSpec = fullSpec;
+        this.parser = parser;
+        this.nameLoc = parser.getToken().loc.copy();
     }
 };
 
@@ -4568,7 +4657,7 @@ _.TensorLiteralParser = class {
         if (this._hexStorage instanceof Uint8Array) {
             return this._hexStorage;
         }
-        const elementType = type && type.getElementType ? type.getElementType() : null;
+        const elementType = type && type.elementType ? type.elementType : null;
         const numElements = type && type.getNumElements ? type.getNumElements() : 0;
         const isComplex = elementType instanceof _.ComplexType;
         const baseElemType = isComplex && elementType.elementType ? elementType.elementType : elementType;
@@ -4700,13 +4789,12 @@ _.EncodingReader = class {
         return this._reader.position;
     }
 
-    size() {
-        return this._reader.length - this._reader.position;
+    empty() {
+        return this.position >= this.length;
     }
 
-    get absolutePosition() {
-        const byteOffset = this._data ? this._data.byteOffset : 0;
-        return byteOffset + this._reader.position;
+    size() {
+        return this._reader.length - this._reader.position;
     }
 
     seek(offset) {
@@ -4801,6 +4889,67 @@ _.EncodingReader = class {
         }
         return entries[entryIdx];
     }
+
+    parseSection(alignmentValidator) {
+        const sectionIDAndHasAlignment = this.parseByte();
+        const length = this.parseVarInt().toNumber();
+        const sectionID = sectionIDAndHasAlignment & 0x7F;
+        const hasAlignment = sectionIDAndHasAlignment & 0x80;
+        if (sectionID >= 9) { // kNumSections
+            throw new mlir.Error(`Invalid section ID: ${sectionID}.`);
+        }
+        if (hasAlignment) {
+            const alignment = this.parseVarInt().toNumber();
+            alignmentValidator(alignment);
+            this.alignTo(alignment);
+        }
+        const sectionData = this.parseBytes(length);
+        return [sectionID, sectionData];
+    }
+
+    parseBlobAndAlignment() {
+        const alignment = this.parseVarInt().toNumber();
+        const dataSize = this.parseVarInt().toNumber();
+        this.alignTo(alignment);
+        const data = this.parseBytes(dataSize);
+        return [data, alignment];
+    }
+
+    alignTo(alignment) {
+        if ((alignment & (alignment - 1)) !== 0) {
+            throw new mlir.Error('Expected alignment to be a power-of-two.');
+        }
+        while ((this.position & (alignment - 1)) !== 0) {
+            const padding = this.parseByte();
+            if (padding !== 0xCB) {
+                throw new mlir.Error(`Expected alignment byte (0xCB), but got: 0x${padding.toString(16)}.`);
+            }
+        }
+    }
+};
+
+_.BytecodeDialect = class {
+
+    load(reader, ctx) {
+        this.dialect = ctx.getOrLoadDialect(this.name);
+        if (!this.dialect) {
+            throw new mlir.Error(`Dialect '${this.name}' is unknown.`);
+        }
+        this.interface = this.dialect;
+        if (this.versionBuffer) {
+            const encReader = new _.EncodingReader(this.versionBuffer, reader.loc);
+            const versionReader = reader.withEncodingReader(encReader);
+            const loadedVersion = this.interface.readVersion(versionReader);
+            if (!loadedVersion) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    getLoadedDialect() {
+        return this.dialect;
+    }
 };
 
 _.DialectBytecodeReader = class {
@@ -4867,6 +5016,10 @@ _.DialectReader = class extends _.DialectBytecodeReader {
         return this.reader.parseBytes(size);
     }
 
+    readResourceHandle() {
+        return this.resourceReader.parseResourceHandle(this.reader);
+    }
+
     readSignedVarInts() {
         const count = this.reader.parseVarInt().toNumber();
         const result = new Array(count);
@@ -4928,8 +5081,8 @@ _.AttrTypeReader = class {
         this.parserConfig = config;
         this.attributes = [];
         this.types = [];
-        this._resolving = false; // Track if we're currently resolving (for deferred parsing)
         this.maxAttrTypeDepth = 5;
+        this._resolving = false;
     }
 
     initialize(dialects, sectionData, offsetSectionData) {
@@ -5058,13 +5211,12 @@ _.AttrTypeReader = class {
 
     parseCustomEntry(entry, reader, entryType, index, depth) {
         // Lazy load the dialect interface (like BytecodeDialect::load)
+        const context = this.fileLoc.context;
         if (entry.dialect.interface === undefined) {
-            entry.dialect.interface = this.fileLoc.context.getDialect(entry.dialect.name);
+            entry.dialect.interface = context.getOrLoadDialect(entry.dialect.name);
         }
+        context.checkDialect(entry.dialect.interface, entry.dialect.name, 'custom entry');
         const dialect = entry.dialect.interface;
-        if (!dialect) {
-            throw new mlir.Error(`Dialect '${entry.dialect.name}' is unknown.`);
-        }
         const dialectReader = new _.DialectReader(this, this.stringReader, this.resourceReader, this.dialectsMap, reader, this.version, depth);
         switch (entryType) {
             case 'type':
@@ -5160,7 +5312,7 @@ _.PropertiesSectionReader = class {
                 const propReader = dialectReader.withEncodingReader(new _.EncodingReader(propData));
                 // Reference: https://github.com/llvm/llvm-project/blob/main/mlir/lib/Bytecode/Reader/BytecodeReader.cpp
                 // Function operations: sym_name (required), function_type (required), arg_attrs (optional), res_attrs (optional)
-                if (opName.endsWith('.func') || /\.func_v\d+$/.test(opName)) {
+                if (opName.getStringRef().endsWith('.func') || /\.func_v\d+$/.test(opName.getStringRef())) {
                     if (propReader.reader.position < propData.length) {
                         const symNameAttr = propReader.readAttribute();
                         if (symNameAttr && symNameAttr.value !== undefined) {
@@ -5188,7 +5340,7 @@ _.PropertiesSectionReader = class {
                     }
                     return;
                 }
-                if (opName.includes('.constant') || opName.endsWith('.const')) {
+                if (opName.getStringRef().includes('.constant') || opName.getStringRef().endsWith('.const')) {
                     if (propReader.reader.position < propData.length) {
                         const attr = propReader.readAttribute();
                         if (attr !== null && attr !== undefined) {
@@ -5201,27 +5353,108 @@ _.PropertiesSectionReader = class {
     }
 };
 
+_.AsmResourceEntryKind = {
+    Blob: 0,
+    Bool: 1,
+    String: 2
+};
+
+_.ParsedResourceEntry = class {
+
+    constructor(key, kind, reader, stringReader) {
+        this.key = key;
+        this.kind = kind;
+        this.reader = reader;
+        this.stringReader = stringReader;
+    }
+
+    parseAsBlob() {
+        if (this.kind === _.AsmResourceEntryKind.Blob) {
+            const [data] = this.reader.parseBlobAndAlignment();
+            return data;
+        }
+        return null;
+    }
+};
+
 _.ResourceSectionReader = class {
 
     constructor() {
-        this._resources = [];
+        this.dialectResources = [];
+        this.dialectResourceHandleRenamingMap = new Map();
     }
 
-    initialize(fileLoc, config, dialects, sectionData /*, offsetSectionData, dialectReader, bufferOwnerRef */) {
-        if (!sectionData) {
-            return;
-        }
-        const reader = new _.EncodingReader(sectionData);
-        const numExternalResourceGroups = reader.parseVarInt().toNumber();
+    initialize(fileLoc, config, dialects, stringReader, sectionData, offsetSectionData, dialectReader) {
+        const resourceReader = new _.EncodingReader(sectionData);
+        const offsetReader = new _.EncodingReader(offsetSectionData);
+        const numExternalResourceGroups = offsetReader.parseVarInt().toNumber();
+        const parseGroup = (handler, allowEmpty = false, processKeyFn = null) => {
+            const resolveKey = (key) => {
+                const remapped = this.dialectResourceHandleRenamingMap.get(key);
+                return remapped === undefined ? key : remapped;
+            };
+            return this.parseResourceGroup(fileLoc, allowEmpty, offsetReader, resourceReader, stringReader, handler, resolveKey, processKeyFn);
+        };
         for (let i = 0; i < numExternalResourceGroups; i++) {
-            reader.parseVarInt(); // key
-            const numResources = reader.parseVarInt().toNumber();
-            for (let j = 0; j < numResources; j++) {
-                reader.parseVarInt(); // key
-                reader.parseVarInt(); // offset
-                reader.parseByte(); // kind
+            const key = stringReader.parseString(offsetReader);
+            const handler = config && config.getResourceParser ? config.getResourceParser(key) : null;
+            if (!parseGroup(handler)) {
+                return false;
             }
         }
+        const ctx = fileLoc.context;
+        while (!offsetReader.empty()) {
+            const dialect = offsetReader.parseEntry(dialects, "dialect");
+            dialect.load(dialectReader, ctx);
+            const handler = dialect.getLoadedDialect();
+            if (!handler) {
+                throw new mlir.Error(`Unknown dialect '${dialect.name}'.`);
+            }
+            const processResourceKeyFn = (key) => {
+                const handle = handler.declareResource(key);
+                if (!handle) {
+                    throw new mlir.Error(`Unknown 'resource' key '${key}' for dialect '${dialect.name}'.`);
+                }
+                this.dialectResourceHandleRenamingMap.set(key, handler.getResourceKey(handle));
+                this.dialectResources.push(handler);
+                return true;
+            };
+            if (!parseGroup(handler, true, processResourceKeyFn)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    parseResourceGroup(fileLoc, allowEmpty, offsetReader, resourceReader, stringReader, handler, remapKey, processKeyFn) {
+        const numResources = offsetReader.parseVarInt().toNumber();
+        for (let i = 0; i < numResources; i++) {
+            const key = stringReader.parseString(offsetReader);
+            const resourceOffset = offsetReader.parseVarInt().toNumber();
+            const kind = offsetReader.parseByte();
+            const data = resourceReader.parseBytes(resourceOffset);
+            if (processKeyFn && !processKeyFn(key)) {
+                return false;
+            }
+            if (allowEmpty && data.length === 0) {
+                continue;
+            }
+            const entryReader = new _.EncodingReader(data);
+            const resolvedKey = remapKey ? remapKey(key) : key;
+            const entry = new _.ParsedResourceEntry(resolvedKey, kind, entryReader, stringReader);
+            if (!handler) {
+                continue;
+            }
+            handler.parseResource(entry);
+            if (!entryReader.empty()) {
+                throw new mlir.Error(`Unexpected trailing bytes in resource entry '${resolvedKey}'.`);
+            }
+        }
+        return true;
+    }
+
+    parseResourceHandle(reader) {
+        return reader.parseEntry(this.dialectResources, "resource handle");
     }
 };
 
@@ -5229,6 +5462,14 @@ _.Location = class {
 
     constructor(context) {
         this.context = context;
+    }
+};
+
+_.DeferredLoc = class {
+
+    constructor(index, identifier) {
+        this.index = index;
+        this.identifier = identifier;
     }
 };
 
@@ -5249,29 +5490,13 @@ _.BytecodeReader = class {
         this._bufferStart = reader instanceof Uint8Array ? reader.byteOffset : 0;
     }
 
-    checkSectionAlignment(alignment) {
-        // Check that the bytecode buffer meets the requested section alignment.
-        // In JavaScript, we validate the byteOffset within the ArrayBuffer.
-        // This ensures the buffer offset is aligned to the requested alignment.
-        if (!Number.isInteger(alignment) || alignment <= 0 || (alignment & (alignment - 1)) !== 0) {
-            throw new mlir.Error(`Invalid alignment value: ${alignment} (must be a power of 2).`);
-        }
-        const isGloballyAligned = (this._bufferStart & (alignment - 1)) === 0;
-        if (!isGloballyAligned) {
-            throw new mlir.Error(`Expected section alignment ${alignment} but bytecode buffer offset 0x${this._bufferStart.toString(16)} is not aligned.`);
-        }
-    }
-
     read() {
         const reader = this.reader;
         const signature = reader.parseBytes(4);
         if (String.fromCharCode(...signature) !== 'ML\xEFR') {
             throw new mlir.Error('Invalid MLIR bytecode signature.');
         }
-        this.version = reader.parseVarInt().toNumber();
-        if (this.version < 0 || this.version > 6) { // kMinSupportedVersion and kVersion
-            throw new mlir.Error(`Invalid MLIR bytecode version '${this.version}'.`);
-        }
+        this.parseVersion(reader);
         this.producer = reader.parseNullTerminatedString();
         const sectionDatas = new Map();
         while (reader.position < reader.length) {
@@ -5284,15 +5509,8 @@ _.BytecodeReader = class {
             }
             if (hasAlignment) {
                 const alignment = reader.parseVarInt().toNumber();
-                // Validate that the buffer can satisfy the requested alignment
                 this.checkSectionAlignment(alignment);
-                // Align the reader position and validate padding bytes
-                while (reader.absolutePosition % alignment !== 0) {
-                    const padding = reader.parseByte();
-                    if (padding !== 0xCB) {
-                        throw new mlir.Error(`Expected alignment byte (0xCB), but got: 0x${padding.toString(16)}.`);
-                    }
-                }
+                reader.alignTo(alignment);
             }
             const sectionData = reader.parseBytes(length);
             sectionDatas.set(sectionID, sectionData);
@@ -5315,6 +5533,28 @@ _.BytecodeReader = class {
         return this.parseIRSection(sectionDatas.get(4));
     }
 
+    checkSectionAlignment(alignment) {
+        // Check that the bytecode buffer meets the requested section alignment.
+        // In JavaScript, we validate the byteOffset within the ArrayBuffer.
+        // This ensures the buffer offset is aligned to the requested alignment.
+        if (!Number.isInteger(alignment) || alignment <= 0 || (alignment & (alignment - 1)) !== 0) {
+            throw new mlir.Error(`Invalid alignment value: ${alignment} (must be a power of 2).`);
+        }
+        const isGloballyAligned = (this._bufferStart & (alignment - 1)) === 0;
+        if (!isGloballyAligned) {
+            throw new mlir.Error(`Expected section alignment ${alignment} but bytecode buffer offset 0x${this._bufferStart.toString(16)} is not aligned.`);
+        }
+    }
+
+    parseVersion(reader) {
+        this.version = reader.parseVarInt().toNumber();
+        const kVersion = 6;
+        const kMinSupportedVersion = 0;
+        if (this.version < kMinSupportedVersion || this.version > kVersion) {
+            throw new mlir.Error(`Unsupported MLIR bytecode version '${this.version}'.`);
+        }
+    }
+
     parseDialectSection(sectionData) {
         const sectionReader = new _.EncodingReader(sectionData);
         const numDialects = sectionReader.parseVarInt().toNumber();
@@ -5322,7 +5562,7 @@ _.BytecodeReader = class {
             this.checkSectionAlignment(alignment);
         };
         for (let i = 0; i < numDialects; i++) {
-            this.dialects.push({});
+            this.dialects.push(new _.BytecodeDialect());
             if (this.version < 1) { // kDialectVersioning
                 this.dialects[i].name = this.stringReader.parseString();
                 continue;
@@ -5362,12 +5602,12 @@ _.BytecodeReader = class {
         }
     }
 
-    parseResourceSection(reader, resourceData, resourceOffsetData) {
-        if (!resourceData) {
+    parseResourceSection(resourceData, resourceOffsetData) {
+        if (!resourceOffsetData) {
             return true;
         }
-        const dialectReader = new _.DialectReader(this.attrTypeReader, this.stringReader, this.resourceReader, this.dialectsMap, reader, this.version);
-        return this.resourceReader.initialize(this.fileLoc, this.config, this.stringReader, resourceData, resourceOffsetData, dialectReader, this.bufferOwnerRef);
+        const dialectReader = new _.DialectReader(this.attrTypeReader, this.stringReader, this.resourceReader, this.dialectsMap, new _.EncodingReader(resourceData || new Uint8Array(0)), this.version);
+        return this.resourceReader.initialize(this.fileLoc, this.config, this.dialects, this.stringReader, resourceData, resourceOffsetData, dialectReader);
     }
 
     parseIRSection(sectionData) {
@@ -5384,7 +5624,8 @@ _.BytecodeReader = class {
             numValues: 0,
             blocks: [block],
             nextValueIdx: 0,
-            isTopLevel: true
+            isTopLevel: true,
+            reader
         }];
         const firstBlockHeader = this.parseBlockHeader(reader);
         regionStack[0].numOpsRemaining = firstBlockHeader.numOps;
@@ -5393,12 +5634,59 @@ _.BytecodeReader = class {
             this.parseBlockArguments(reader, block, scope, 0);
             regionStack[0].nextValueIdx = block.arguments ? block.arguments.length : 0;
         }
+        // Iteratively parse regions until everything has been resolved.
         while (regionStack.length > 0) {
-            const state = regionStack[regionStack.length - 1];
-            let pushedRegions = false;
-            while (state.numOpsRemaining > 0 && !pushedRegions) {
-                state.numOpsRemaining--;
-                const { state: opState, resultNames, isIsolatedFromAbove, resultIndices } = this.parseOpWithoutRegions(reader, state);
+            this.parseRegions(regionStack, regionStack[regionStack.length - 1]);
+        }
+        return block;
+    }
+
+    parseRegion(readState) {
+        const reader = readState.reader;
+        // Parse the number of blocks in the region.
+        const numBlocks = reader.parseVarInt().toNumber();
+        // If the region is empty, there is nothing else to do.
+        if (numBlocks === 0) {
+            return false;
+        }
+        // Parse the number of values defined in this region.
+        const numValues = reader.parseVarInt().toNumber();
+        readState.numValues = numValues;
+        readState.numBlocks = numBlocks;
+        // Create the blocks within this region.
+        const blocks = [];
+        for (let j = 0; j < numBlocks; j++) {
+            blocks.push({ operations: [], arguments: [] });
+        }
+        readState.blocks = blocks;
+        readState.region.blocks = blocks;
+        // Prepare the current value scope for this region.
+        const scope = this.valueScopes[this.valueScopes.length - 1];
+        const valueOffset = scope.length;
+        readState.valueOffset = valueOffset;
+        for (let j = 0; j < numValues; j++) {
+            scope.push(null);
+        }
+        // Parse the entry block of the region.
+        readState.curBlock = 0;
+        const blockHeader = this.parseBlockHeader(reader);
+        readState.numOpsRemaining = blockHeader.numOps;
+        if (blockHeader.hasArgs) {
+            this.parseBlockArguments(reader, blocks[0], scope, valueOffset);
+        }
+        const numBlockArgs = blocks[0].arguments ? blocks[0].arguments.length : 0;
+        readState.nextValueIdx = valueOffset + numBlockArgs;
+        return true;
+    }
+
+    parseRegions(regionStack, readState) {
+        const reader = readState.reader;
+        while (true) {
+            while (readState.numOpsRemaining > 0) {
+                readState.numOpsRemaining--;
+                // Read in the next operation. We don't read its regions directly,
+                // we handle those afterwards as necessary.
+                const { state: opState, resultNames, isIsolatedFromAbove, resultIndices } = this.parseOpWithoutRegions(reader, readState);
                 const op = _.Operation.create(opState);
                 // Assign result names for Netron display (reference: names are in parser symbol table)
                 // Also update the value scope to replace placeholders with actual OpResult objects
@@ -5413,104 +5701,70 @@ _.BytecodeReader = class {
                         }
                     }
                 }
-                state.blocks[state.curBlock].operations.push(op);
+                readState.blocks[readState.curBlock].operations.push(op);
                 if (op.regions && op.regions.length > 0) {
                     for (let i = op.regions.length - 1; i >= 0; i--) {
                         const region = op.regions[i];
-                        const regionReader = reader;
-                        if (this.version >= 2 && isIsolatedFromAbove) { // kLazyLoading
-                            const sectionIDAndHasAlignment = reader.parseByte();
-                            /* const sectionID = sectionIDAndHasAlignment & 0x7F; */
-                            reader.parseVarInt(); // section length
-                            const hasAlignment = sectionIDAndHasAlignment & 0x80;
-                            if (hasAlignment) {
-                                const alignment = reader.parseVarInt().toNumber();
-                                // Validate that the buffer can satisfy the requested alignment
-                                this.checkSectionAlignment(alignment);
-                                // Align the reader position and validate padding bytes
-                                while (reader.absolutePosition % alignment !== 0) {
-                                    const padding = reader.parseByte();
-                                    if (padding !== 0xCB) {
-                                        throw new mlir.Error(`Expected alignment byte (0xCB), but got: 0x${padding.toString(16)}.`);
-                                    }
-                                }
-                            }
-                        }
-                        const numBlocks = regionReader.parseVarInt().toNumber();
-                        if (numBlocks === 0) {
-                            continue;
-                        }
-                        const numValues = regionReader.parseVarInt().toNumber();
-                        const blocks = [];
-                        for (let j = 0; j < numBlocks; j++) {
-                            blocks.push({ operations: [], arguments: [] });
-                        }
-                        region.blocks = blocks;
-                        if (isIsolatedFromAbove) {
-                            this.valueScopes.push([]);
-                        }
-                        const scope = this.valueScopes[this.valueScopes.length - 1];
-                        const valueOffset = scope.length;
-                        for (let j = 0; j < numValues; j++) {
-                            scope.push(null);
-                        }
-                        const blockHeader = this.parseBlockHeader(regionReader);
-                        if (blockHeader.hasArgs) {
-                            this.parseBlockArguments(regionReader, blocks[0], scope, valueOffset);
-                        }
-                        const numBlockArgs = blocks[0].arguments ? blocks[0].arguments.length : 0;
-                        regionStack.push({
+                        const childState = {
                             region,
                             curRegion: 0,
                             numRegions: 1,
                             curBlock: 0,
-                            numBlocks,
-                            numOpsRemaining: blockHeader.numOps,
-                            numValues,
-                            blocks,
-                            valueOffset,
-                            nextValueIdx: valueOffset + numBlockArgs,
-                            isIsolated: isIsolatedFromAbove
-                        });
-                        pushedRegions = true;
+                            numBlocks: 0,
+                            numOpsRemaining: 0,
+                            numValues: 0,
+                            blocks: [],
+                            valueOffset: 0,
+                            nextValueIdx: 0,
+                            isIsolated: isIsolatedFromAbove,
+                            reader,
+                            owningReader: null
+                        };
+                        // Isolated regions are encoded as a section in version 2 and above.
+                        if (this.version >= 2 && isIsolatedFromAbove) { // kLazyLoading
+                            const checkSectionAlignment = (alignment) => {
+                                this.checkSectionAlignment(alignment);
+                            };
+                            const [sectionID, sectionData] = reader.parseSection(checkSectionAlignment);
+                            if (sectionID !== 4) { // kIR
+                                throw new mlir.Error(`Expected IR section for region.`);
+                            }
+                            childState.owningReader = new _.EncodingReader(sectionData);
+                            childState.reader = childState.owningReader;
+                        }
+                        // If the op is isolated from above, push a new value scope.
+                        if (isIsolatedFromAbove) {
+                            this.valueScopes.push([]);
+                        }
+                        // Parse the region and push to stack if non-empty
+                        if (this.parseRegion(childState)) {
+                            regionStack.push(childState);
+                            return;
+                        }
                     }
                 }
             }
-
-            // If we pushed regions, continue outer loop to process them first
-            if (pushedRegions) {
-                continue;
+            // Move to the next block of the region.
+            readState.curBlock++;
+            if (readState.curBlock >= readState.numBlocks) {
+                break;
             }
-
-            // Check if we need to move to next block or pop the stack
-            if (state.numOpsRemaining === 0) {
-                state.curBlock++;
-                if (state.curBlock < state.numBlocks) {
-                    // Parse next block header
-                    const blockHeader = this.parseBlockHeader(reader);
-                    state.numOpsRemaining = blockHeader.numOps;
-                    if (blockHeader.hasArgs) {
-                        const scope = this.valueScopes[this.valueScopes.length - 1];
-                        // Block arguments start at current nextValueIdx
-                        const argOffset = state.nextValueIdx ?? 0;
-                        this.parseBlockArguments(reader, state.blocks[state.curBlock], scope, argOffset);
-                        // Update nextValueIdx to account for block arguments
-                        const numBlockArgs = state.blocks[state.curBlock].arguments ? state.blocks[state.curBlock].arguments.length : 0;
-                        if (state.nextValueIdx !== undefined) {
-                            state.nextValueIdx += numBlockArgs;
-                        }
-                    }
-                } else {
-                    // Pop this region
-                    if (state.isIsolated) {
-                        this.valueScopes.pop();
-                    }
-                    regionStack.pop();
+            const blockHeader = this.parseBlockHeader(reader);
+            readState.numOpsRemaining = blockHeader.numOps;
+            if (blockHeader.hasArgs) {
+                const scope = this.valueScopes[this.valueScopes.length - 1];
+                const argOffset = readState.nextValueIdx === undefined ? 0 : readState.nextValueIdx;
+                this.parseBlockArguments(reader, readState.blocks[readState.curBlock], scope, argOffset);
+                const numBlockArgs = readState.blocks[readState.curBlock].arguments ? readState.blocks[readState.curBlock].arguments.length : 0;
+                if (readState.nextValueIdx !== undefined) {
+                    readState.nextValueIdx += numBlockArgs;
                 }
             }
         }
-
-        return block;
+        if (readState.isIsolated) {
+            this.valueScopes.pop();
+        }
+        regionStack.pop();
     }
 
     parseBlockHeader(reader) {
@@ -5598,16 +5852,21 @@ _.BytecodeReader = class {
         return orders;
     }
 
+    parseOpName(reader) {
+        const opName = reader.parseEntry(this.opNames, 'operation name');
+        if (!opName.opName) {
+            const name = `${opName.dialect.name}.${opName.name}`;
+            opName.opName = _.RegisteredOperationName.lookup(name, this.fileLoc.context);
+            if (!opName.opName) {
+                throw new mlir.Error(`Unregistered bytecode operation '${name}'.`);
+            }
+        }
+        return [opName.opName, opName.wasRegistered];
+    }
+
     parseOpWithoutRegions(reader, state) {
         // Parse operation name index
-        const opNameIdx = reader.parseVarInt().toNumber();
-        const opNameEntry = this.opNames[opNameIdx];
-        if (!opNameEntry) {
-            throw new mlir.Error(`Invalid operation name index '${opNameIdx}' (have ${this._opNames.length} ops) at position ${reader.position}.`);
-        }
-        const fullName = `${opNameEntry.dialect.name}.${opNameEntry.name}`;
-
-        // Parse operation mask
+        const [opName, wasRegistered] = this.parseOpName(reader);
         const opMask = reader.parseByte();
         const kHasAttrs = 0x01;
         const kHasResults = 0x02;
@@ -5616,36 +5875,27 @@ _.BytecodeReader = class {
         const kHasInlineRegions = 0x10;
         const kHasUseListOrders = 0x20;
         const kHasProperties = 0x40;
-        const opName = _.RegisteredOperationName.lookup(fullName, this.fileLoc.context);
-        const op = new _.OperationState(opName);
-        const [dialectName] = fullName.split('.');
-        const dialect = this.fileLoc.context.getDialect(dialectName);
-        if (dialect) {
-            const opInfo = dialect.getOperation(fullName);
-            if (opInfo) {
-                op.metadata = opInfo.metadata;
-            }
-        }
+        const opState = new _.OperationState(null, opName);
         const locIdx = reader.parseVarInt().toNumber();
-        op.location = this.attrTypeReader.readAttribute(locIdx);
+        opState.location = this.attrTypeReader.readAttribute(locIdx);
         if (opMask & kHasAttrs) {
             const dictAttrIdx = reader.parseVarInt().toNumber();
             const dictAttr = this.attrTypeReader.readAttribute(dictAttrIdx);
             if (dictAttr && dictAttr.value) {
                 if (dictAttr.value instanceof Map) {
                     // Already parsed as Map from custom-encoded DictionaryAttr
-                    op.attributes = dictAttr.value;
+                    opState.attributes = dictAttr.value;
                 } else if (typeof dictAttr.value === 'string') {
                     // Parse dictionary attribute from ASM string format
-                    op.attributes = this.parseAttributeDict(dictAttr.value);
+                    opState.attributes = this.parseAttributeDict(dictAttr.value);
                 }
             }
         }
         // Parse properties (version >= 5)
         if (opMask & kHasProperties) {
-            if (opNameEntry.wasRegistered) {
+            if (wasRegistered) {
                 const dialectReader = new _.DialectReader(this.attrTypeReader, this.stringReader, this.resourceReader, this.dialectsMap, reader, this.version);
-                this.propertiesReader.read(this.fileLoc, dialectReader, fullName, op);
+                this.propertiesReader.read(this.fileLoc, dialectReader, opName, opState);
             } else {
                 // Unregistered operations store properties as a single dictionary attribute
                 const propAttrIdx = reader.parseVarInt().toNumber();
@@ -5653,12 +5903,11 @@ _.BytecodeReader = class {
                 if (propAttr && propAttr.value) {
                     const propAttrs = this.parseAttributeDict(propAttr.value);
                     for (const [key, value] of propAttrs) {
-                        op.addAttribute(key, value);
+                        opState.addAttribute(key, value);
                     }
                 }
             }
         }
-
         // Parse results - add types to OperationState.types, track values in scope
         const resultNames = [];
         const resultIndices = [];
@@ -5668,9 +5917,7 @@ _.BytecodeReader = class {
             for (let i = 0; i < numResults; i++) {
                 const typeIdx = reader.parseVarInt().toNumber();
                 const type = this.attrTypeReader.readType(typeIdx);
-                // Add type to OperationState.types (reference pattern)
-                op.addTypes([type]);
-                // Track result name and index for later assignment
+                opState.addTypes([type]);
                 const valueIdx = state && state.nextValueIdx !== undefined ? state.nextValueIdx++ : scope.length;
                 const valueName = `%${valueIdx}`;
                 resultNames.push(valueName);
@@ -5692,9 +5939,9 @@ _.BytecodeReader = class {
                 const valueIdx = reader.parseVarInt().toNumber();
                 const scope = this.valueScopes[this.valueScopes.length - 1];
                 if (valueIdx < scope.length && scope[valueIdx]) {
-                    op.operands.push(scope[valueIdx]);
+                    opState.operands.push(scope[valueIdx]);
                 } else {
-                    op.operands.push(new _.Value(`%${valueIdx}`, null));
+                    opState.operands.push(new _.Value(`%${valueIdx}`, null));
                 }
             }
         }
@@ -5702,10 +5949,10 @@ _.BytecodeReader = class {
         // Parse successors
         if (opMask & kHasSuccessors) {
             const numSuccessors = reader.parseVarInt().toNumber();
-            op.successors = [];
+            opState.successors = [];
             for (let i = 0; i < numSuccessors; i++) {
                 const blockIdx = reader.parseVarInt().toNumber();
-                op.successors.push(blockIdx);
+                opState.successors.push(blockIdx);
             }
         }
         // Parse use-list orders (version >= 3)
@@ -5713,7 +5960,7 @@ _.BytecodeReader = class {
         // This is stored but not currently applied to the IR structure.
         const useListOrders = [];
         if (this.version >= _.BytecodeReader.kUseListOrdering && (opMask & kHasUseListOrders)) {
-            const numResults = op.types.length;
+            const numResults = opState.types.length;
             for (let i = 0; i < numResults; i++) {
                 const indexBitWidth = reader.parseVarInt().toNumber();
                 if (indexBitWidth > 0) {
@@ -5727,7 +5974,7 @@ _.BytecodeReader = class {
             }
         }
         if (useListOrders.length > 0) {
-            op.useListOrders = useListOrders;
+            opState.useListOrders = useListOrders;
         }
         // Parse inline regions
         let isIsolatedFromAbove = false;
@@ -5736,10 +5983,10 @@ _.BytecodeReader = class {
             const numRegions = (numRegionsAndIsIsolated >> 1n).toNumber();
             isIsolatedFromAbove = (numRegionsAndIsIsolated & 1n) === 1n;
             for (let i = 0; i < numRegions; i++) {
-                op.regions.push({ blocks: [] });
+                opState.regions.push({ blocks: [] });
             }
         }
-        return { state: op, resultNames, isIsolatedFromAbove, resultIndices };
+        return { state: opState, resultNames, isIsolatedFromAbove, resultIndices };
     }
 
     parseAttributeDict(str) {
@@ -6508,6 +6755,7 @@ _.DialectContext = class {
         const operations = metadata.operations;
         this._dialects = new Map();
         this._dialects.set('builtin', new _.BuiltinDialect(operations));
+        this._dialects.set('std', new _.Dialect(operations, 'std'));
         this._dialects.set('bufferization', new _.BufferizationDialect(operations));
         this._dialects.set('stablehlo', new _.StableHLODialect(operations));
         this._dialects.set('vhlo', new _.VhloDialect(operations));
@@ -6515,13 +6763,13 @@ _.DialectContext = class {
         this._dialects.set('affine', new _.AffineDialect(operations));
         this._dialects.set('asuka', new _.AsukaDialect(operations));
         this._dialects.set('arith', new _.ArithDialect(operations));
-        this._dialects.set('async', new _.AsyncDialect(operations));
+        this._dialects.set('async', new _.async.AsyncDialect(operations));
         this._dialects.set('cf', new _.CFDialect(operations));
         this._dialects.set('emitc', new _.EmitCDialect(operations));
         this._dialects.set('complex', new _.Dialect(operations, 'complex'));
         this._dialects.set('index', new _.Dialect(operations, 'index'));
-        this._dialects.set('pdl', new _.PDLDialect(operations));
-        this._dialects.set('ptr', new _.PtrDialect(operations));
+        this._dialects.set('pdl', new _.pdl.PDLDialect(operations));
+        this._dialects.set('ptr', new _.ptr.PtrDialect(operations));
         this._dialects.set('ub', new _.Dialect(operations, 'ub'));
         this._dialects.set('amdgpu', new _.AMDGPUDialect(operations));
         this._dialects.set('nvgpu', new _.NVGPUDialect(operations));
@@ -6537,7 +6785,7 @@ _.DialectContext = class {
         this._dialects.set('arm_sve', new _.ArmSVEDialect(operations));
         this._dialects.set('shard', new _.ShardDialect(operations));
         this._dialects.set('amx', new _.Dialect(operations, 'amx'));
-        this._dialects.set('smt', new _.SMTDialect(operations));
+        this._dialects.set('smt', new _.smt.SMTDialect(operations));
         this._dialects.set('lagrad', new _.Dialect(operations, 'lagrad'));
         this._dialects.set('iree_codegen', new _.IREECodegenDialect(operations));
         this._dialects.set('iree_encoding', new _.Dialect(operations, 'iree_encoding'));
@@ -6547,7 +6795,7 @@ _.DialectContext = class {
         this._dialects.set('sparse_tensor', new _.SparseTensorDialect(operations));
         this._dialects.set('func', new _.FuncDialect(operations));
         this._dialects.set('gpu', new _.GpuDialect(operations));
-        this._dialects.set('llvm', new _.LLVMDialect(operations));
+        this._dialects.set('llvm', new _.LLVM.LLVMDialect(operations));
         this._dialects.set('xegpu', new _.XeGPUDialect(operations));
         this._dialects.set('memref', new _.MemRefDialect(operations));
         this._dialects.set('vector', new _.VectorDialect(operations));
@@ -6596,7 +6844,7 @@ _.DialectContext = class {
         this._dialects.set('irdl', new _.IRDLDialect(operations));
         this._dialects.set('transform', new _.TransformDialect(operations));
         this._dialects.set('wasmssa', new _.WasmSSADialect(operations));
-        this._dialects.set('spirv', new _.SPIRVDialect(operations));
+        this._dialects.set('spirv', new _.spirv.SPIRVDialect(operations));
         this._dialects.set('spv', this._dialects.get('spirv'));
         this._dialects.set('toy', new _.ToyDialect(operations));
         this._dialects.set('top', new _.Dialect(operations, 'top'));
@@ -6604,8 +6852,8 @@ _.DialectContext = class {
         this._dialects.set('sdfg', new _.SdfgDialect(operations));
         this._dialects.set('sdir', this._dialects.get('sdfg'));
         this._dialects.set('check', new _.Dialect(operations, 'check'));
-        this._dialects.set('tt', new _.TritonDialect(operations));
-        this._dialects.set('ttg', new _.TritonGPUDialect(operations));
+        this._dialects.set('tt', new _.triton.TritonDialect(operations));
+        this._dialects.set('ttg', new _.triton.gpu.TritonGPUDialect(operations));
         this._dialects.set('triton_gpu', this._dialects.get('ttg'));
         this._dialects.set('gluon', new _.GluonDialect(operations));
         this._dialects.set('ttng', new _.TritonNvidiaGPUDialect(operations));
@@ -6614,7 +6862,7 @@ _.DialectContext = class {
         this._dialects.set('amd_gpu', this._dialects.get('amdg'));
         this._dialects.set('michelson', new _.MichelsonDialect(operations));
         this._dialects.set('tensorrt', new _.TensorRTDialect(operations));
-        this._dialects.set('executor', new _.ExecutorDialect(operations));
+        this._dialects.set('executor', new _.executor.ExecutorDialect(operations));
         this._dialects.set('exec', this._dialects.get('executor'));
         this._dialects.set('tfrt_test', new _.TFRTTestDialect(operations));
         this._dialects.set('xevm', new _.XeVMDialect(operations));
@@ -6660,12 +6908,33 @@ _.DialectContext = class {
         this._dialects.set('xla_framework', new _.Dialect(operations, 'xla_framework'));
         this._dialects.set('ifrt', new _.Dialect(operations, 'ifrt'));
         this._dialects.set('vifrt', new _.Dialect(operations, 'vifrt'));
+        this._dialects.set('nir', new _.Dialect(operations, 'nir'));
         this._dialects.set('triton_xla', new _.TritonXlaDialect(operations));
         this._dialects.set('xtile', new _.XTileDialect(operations));
+        this._dialects.set('ensemble', new _.EnsembleDialect(operations));
+        this._dialects.set('poly', new _.PolyDialect(operations));
+        this._dialects.set('noisy', new _.NoisyDialect(operations));
     }
 
-    getDialect(name) {
+    getOrLoadDialect(name) {
         return this._dialects.get(name);
+    }
+
+    getLoadedDialect(name) {
+        return this._dialects.has(name);
+    }
+
+    checkDialect(dialect, dialectName, context) {
+        if (!dialect) {
+            switch (dialectName) {
+                case 'common':
+                case 'torq_hl':
+                case 'xir':
+                    throw new mlir.Error(`Undocumented ${context} dialect '${dialectName}'.`);
+                default:
+                    throw new mlir.Error(`Unsupported ${context} dialect '${dialectName}'.`);
+            }
+        }
     }
 
     redirect(name) {
@@ -6681,7 +6950,6 @@ _.Dialect = class {
         this._customDirectives = new Map();
         this._customTypes = new Map();
         this._customAttributes = new Map();
-        this._customTraits = new Map();
         this.registerCustomDirective('DynamicIndexList', this.parseDynamicIndexList.bind(this));
         this.registerCustomDirective('Offsets', this.parseOffsets.bind(this));
         this.registerCustomDirective('SymbolVisibility', this.parseSymbolVisibility.bind(this));
@@ -6697,13 +6965,13 @@ _.Dialect = class {
         this.registerCustomAttribute('VM_ConstantIntegerValueAttr', this.parseTypedAttrInterface.bind(this));
         this.registerCustomAttribute('Util_AnySerializableAttr', this.parseTypedAttrInterface.bind(this));
         this.registerCustomAttribute('ElementsAttr', this.parseTypedAttrInterface.bind(this));
-        // ElementsAttr constraints - these have no valueType in TableGen, so type must be parsed from input
         this.registerCustomAttribute('DenseElementsAttr', this.parseTypedAttrInterface.bind(this));
         this.registerCustomAttribute('I32ElementsAttr', this.parseTypedAttrInterface.bind(this));
         this.registerCustomAttribute('I64ElementsAttr', this.parseTypedAttrInterface.bind(this));
         this.registerCustomAttribute('F64ElementsAttr', this.parseTypedAttrInterface.bind(this));
         this.registerCustomAttribute('IndexElementsAttr', this.parseTypedAttrInterface.bind(this));
         this.registerCustomAttribute('AnyI32ElementsAttr', this.parseTypedAttrInterface.bind(this));
+        this.registerCustomAttribute('AnyIntElementsAttr', this.parseTypedAttrInterface.bind(this));
         this.registerCustomAttribute('StringElementsAttr', this.parseTypedAttrInterface.bind(this));
         this.registerCustomAttribute('RankedF32ElementsAttr', this.parseTypedAttrInterface.bind(this));
         this.registerCustomAttribute('RankedF64ElementsAttr', this.parseTypedAttrInterface.bind(this));
@@ -6723,31 +6991,33 @@ _.Dialect = class {
         this.registerCustomAttribute('DefaultValuedEnumAttr', this.parseDefaultValuedAttr.bind(this));
         this.registerCustomAttribute('DefaultValuedProp', this.parseDefaultValuedAttr.bind(this));
         this.registerCustomAttribute('ConfinedAttr', this.parseConfinedAttr.bind(this));
+        this.registerCustomAttribute('IntValidAlignment', this.parseConfinedAttr.bind(this));
         this.registerCustomAttribute('TypeAttrOf', this.parseTypeAttrOf.bind(this));
         this.registerCustomAttribute('AnyAttrOf', this.parseAnyAttrOf.bind(this));
         this.registerCustomAttribute('ArrayAttr', this.parseArrayAttr.bind(this));
         this.registerCustomAttribute('TypedArrayAttrBase', this.parseArrayAttr.bind(this));
-        this.registerCustomAttribute('I64Attr', this.parseIntegerAttr.bind(this, 'i64'));
-        this.registerCustomAttribute('I32Attr', this.parseIntegerAttr.bind(this, 'i32'));
-        this.registerCustomAttribute('I16Attr', this.parseIntegerAttr.bind(this, 'i16'));
-        this.registerCustomAttribute('I8Attr', this.parseIntegerAttr.bind(this, 'i8'));
-        this.registerCustomAttribute('I1Attr', this.parseIntegerAttr.bind(this, 'i1'));
-        this.registerCustomAttribute('SI64Attr', this.parseIntegerAttr.bind(this, 'si64'));
-        this.registerCustomAttribute('SI32Attr', this.parseIntegerAttr.bind(this, 'si32'));
-        this.registerCustomAttribute('UI64Attr', this.parseIntegerAttr.bind(this, 'ui64'));
-        this.registerCustomAttribute('UI32Attr', this.parseIntegerAttr.bind(this, 'ui32'));
-        this.registerCustomAttribute('IndexAttr', this.parseIntegerAttr.bind(this, 'index'));
-        this.registerCustomAttribute('F64Attr', this.parseFloatAttr.bind(this, 'f64'));
-        this.registerCustomAttribute('F32Attr', this.parseFloatAttr.bind(this, 'f32'));
-        this.registerCustomAttribute('F16Attr', this.parseFloatAttr.bind(this, 'f16'));
-        this.registerCustomAttribute('BF16Attr', this.parseFloatAttr.bind(this, 'bf16'));
-        this.registerCustomAttribute('StrAttr', this.parseStrAttr.bind(this));
+        this.registerCustomAttribute('DenseI64ArrayAttr', _.DenseI64ArrayAttr.parse);
+        this.registerCustomAttribute('I64Attr', (parser) => parser.parseAttribute(new _.IntegerType('i64')));
+        this.registerCustomAttribute('I32Attr', (parser) => parser.parseAttribute(new _.IntegerType('i32')));
+        this.registerCustomAttribute('I16Attr', (parser) => parser.parseAttribute(new _.IntegerType('i16')));
+        this.registerCustomAttribute('I8Attr', (parser) => parser.parseAttribute(new _.IntegerType('i8')));
+        this.registerCustomAttribute('I1Attr', (parser) => parser.parseAttribute(new _.IntegerType('i1')));
+        this.registerCustomAttribute('SI64Attr', (parser) => parser.parseAttribute(new _.IntegerType('si64')));
+        this.registerCustomAttribute('SI32Attr', (parser) => parser.parseAttribute(new _.IntegerType('si32')));
+        this.registerCustomAttribute('UI64Attr', (parser) => parser.parseAttribute(new _.IntegerType('ui64')));
+        this.registerCustomAttribute('UI32Attr', (parser) => parser.parseAttribute(new _.IntegerType('ui32')));
+        this.registerCustomAttribute('IndexAttr', (parser) => parser.parseAttribute(new _.IntegerType('index')));
+        this.registerCustomAttribute('I64Prop', (parser) => parser.parseAttribute(new _.IntegerType('i64')));
+        this.registerCustomAttribute('I32Prop', (parser) => parser.parseAttribute(new _.IntegerType('i32')));
+        this.registerCustomAttribute('AlignmentProp', (parser) => parser.parseAttribute(new _.IntegerType('i64')));
+        this.registerCustomAttribute('F64Attr', (parser) => parser.parseAttribute(new _.FloatType('f64')));
+        this.registerCustomAttribute('F32Attr', (parser) => parser.parseAttribute(new _.FloatType('f32')));
+        this.registerCustomAttribute('F16Attr', (parser) => parser.parseAttribute(new _.FloatType('f16')));
+        this.registerCustomAttribute('BF16Attr', (parser) => parser.parseAttribute(new _.FloatType('bf16')));
+        this.registerCustomAttribute('StrAttr', (parser) => parser.parseAttribute(new _.PrimitiveType('string')));
         this.registerCustomAttribute('TypedStrAttr', this.parseTypedAttrInterface.bind(this));
-        this.registerCustomAttribute('LevelAttr', this.parseIntegerAttr.bind(this, 'index'));
+        this.registerCustomAttribute('LevelAttr', (parser) => parser.parseAttribute(new _.IntegerType('index')));
         this.registerCustomType('Optional', this.parseOptional.bind(this));
-        this.registerCustomTrait('AllTypesMatch', this._applyAllTypesMatch.bind(this));
-        this.registerCustomTrait('AttrSizedOperandSegments', this._applyAttrSizedOperandSegments.bind(this));
-        this.registerCustomTrait('TypesMatchWith', this._applyTypesMatchWith.bind(this));
         for (const metadata of operations.get(name) || []) {
             this.registerOperandName(metadata.name, metadata);
         }
@@ -6825,118 +7095,453 @@ _.Dialect = class {
         this._customAttributes.set(name, parserFn);
     }
 
-    registerCustomTrait(name, applyFn) {
-        this._customTraits.set(name, applyFn);
+    createBuildableType(constraint) {
+        switch (constraint.name) {
+            case 'AMDGPU_TDMDescriptorType': return new _.Type('!amdgpu.tdm.descriptor');
+            case 'AnyIRModule': return new _.Type('!transform.any_op');
+            case 'AnySignlessIntegerOrIndex': return new _.IndexType();
+            case 'Async_CoroHandleType': return new _.Type('!async.coro.handle');
+            case 'Async_CoroIdType': return new _.Type('!async.coro.id');
+            case 'Async_CoroStateType': return new _.Type('!async.coro.state');
+            case 'Async_GroupType': return new _.async.GroupType();
+            case 'Async_TokenType': return new _.async.TokenType();
+            case 'Async_ValueType': return new _.async.ValueType(new _.MemRefType([-1], new _.Type('f32')));
+            case 'BF16': return new _.Type('bf16');
+            case 'BoolType': return new _.Type('!smt.bool');
+            case 'CanonicalLoopInfoType': return new _.Type('!omp.canonical_loop_info');
+            case 'ControlType': return new _.Type('!tf_type.control');
+            case 'CoreRT_OpHandlerType': return new _.Type('!corert.ophandler');
+            case 'CoreRT_StringType': return new _.Type('!corert.string');
+            case 'CoreRT_TensorHandleType': return new _.Type('!corert.tensorhandle');
+            case 'CUDA_BlasGemmAlgorithm': return new _.Type('!cuda.blas.gemm_algorithm');
+            case 'CUDA_BlasHandle': return new _.Type('!cuda.blas.handle');
+            case 'CUDA_Device': return new _.Type('!cuda.device');
+            case 'CUDA_Event': return new _.Type('!cuda.event');
+            case 'CUDA_Function': return new _.Type('!cuda.function');
+            case 'CUDA_Module': return new _.Type('!cuda.module');
+            case 'CUDA_Stream': return new _.Type('!cuda.stream');
+            case 'EmitC_PointerType': return new _.Type('!emitc.ptr<i32>');
+            case 'Executor_HostPtr': return new _.Type('!executor.ptr<host>');
+            case 'Executor_StrLiteral': return new _.Type('!executor.str_literal');
+            case 'Executor_Table': return new _.Type('!executor.table<>');
+            case 'F128': return new _.Type('f128');
+            case 'F16': return new _.Type('f16');
+            case 'F32': return new _.Type('f32');
+            case 'F4E2M1FN': return new _.Type('f4E2M1FN');
+            case 'F64': return new _.Type('f64');
+            case 'F6E2M3FN': return new _.Type('f6E2M3FN');
+            case 'F6E3M2FN': return new _.Type('f6E3M2FN');
+            case 'F80': return new _.Type('f80');
+            case 'F8E3M4': return new _.Type('f8E3M4');
+            case 'F8E4M3': return new _.Type('f8E4M3');
+            case 'F8E4M3B11FNUZ': return new _.Type('f8E4M3B11FNUZ');
+            case 'F8E4M3FN': return new _.Type('f8E4M3FN');
+            case 'F8E4M3FNUZ': return new _.Type('f8E4M3FNUZ');
+            case 'F8E5M2': return new _.Type('f8E5M2');
+            case 'F8E5M2FNUZ': return new _.Type('f8E5M2FNUZ');
+            case 'F8E8M0FNU': return new _.Type('f8E8M0FNU');
+            case 'FLOW_Channel': return new _.Type('!flow.channel');
+            case 'GPU_AsyncToken': return new _.Type('!gpu.async.token');
+            case 'GPU_SparseDnTensorHandle': return new _.Type('!gpu.sparse.dntensor_handle');
+            case 'GPU_SparseSpGEMMOpHandle': return new _.Type('!gpu.sparse.spgemmop_handle');
+            case 'GPU_SparseSpMatHandle': return new _.Type('!gpu.sparse.spmat_handle');
+            case 'HostBufferType': return new _.Type('!tfrt_ht.host_buffer');
+            case 'I1': return new _.IntegerType('i1');
+            case 'I128': return new _.IntegerType('i128');
+            case 'I16': return new _.IntegerType('i16');
+            case 'I32': return new _.IntegerType('i32');
+            case 'I64': return new _.IntegerType('i64');
+            case 'I8': return new _.IntegerType('i8');
+            case 'Ifrt_ArrayType': return new _.Type('!ifrt.array');
+            case 'Ifrt_ControlType': return new _.Type('!ifrt.control');
+            case 'Index': return new _.IndexType();
+            case 'IntType': return new _.Type('!smt.int');
+            case 'IRDL_AttributeType': return new _.Type('!irdl.attribute');
+            case 'IRDL_RegionType': return new _.Type('!irdl.region');
+            case 'IREE_Input_GlobalRefAttr': return new _.Type('!iree_input.global.ref');
+            case 'LLVM_DefaultPointer': return new _.Type('!llvm.ptr');
+            case 'LLVM_PointerGeneric': return new _.Type('!llvm.ptr');
+            case 'LLVM_PointerGlobal': return new _.Type('!llvm.ptr<1>');
+            case 'LLVM_PointerShared': return new _.Type('!llvm.ptr<3>');
+            case 'LLVM_PointerSharedCluster': return new _.Type('!llvm.ptr<7>');
+            case 'LLVM_PointerTensor': return new _.Type('!llvm.ptr<6>');
+            case 'LLVM_PointerTensorMemory': return new _.Type('!llvm.ptr<6>');
+            case 'LLVM_TokenType': return new _.Type('!llvm.token');
+            case 'MLProgram_TokenType': return new _.Type('!ml_program.token');
+            case 'MlrtAsyncHandleType': return new _.Type('!mlrt.async_handle');
+            case 'MlrtFutureType': return new _.Type('!mlrt.future');
+            case 'MlrtPromiseType': return new _.Type('!mlrt.promise');
+            case 'MPI_Comm': return new _.Type('!mpi.comm');
+            case 'MPI_Request': return new _.Type('!mpi.request');
+            case 'MPI_Retval': return new _.Type('!mpi.retval');
+            case 'Noisy_I32': return new _.Type('!noisy.i32');
+            case 'NoneType': return new _.Type('none');
+            case 'NullPointer': return new _.Type('!iree_codegen.null_pointer');
+            case 'NVGPU_DeviceAsyncToken': return new _.Type('!nvgpu.device.async.token');
+            case 'NVGPU_MmaSparseSyncMetadataType': return new _.VectorType([2], new _.IntegerType('i16'));
+            case 'OMP_MapBoundsType': return new _.Type('!omp.map.bounds');
+            case 'OpaqueTensorType': return new _.Type('!tf_type.tensor');
+            case 'OpenACC_DataBoundsType': return new _.Type('!acc.data_bounds');
+            case 'OpenACC_DeclareTokenType': return new _.Type('!acc.declare_token');
+            case 'OpenMP_MapBoundsType': return new _.Type('!omp.map.bounds');
+            case 'PDL_Attribute': return new _.pdl.AttributeType();
+            case 'PDL_Operation': return new _.pdl.OperationType();
+            case 'PDL_OperationType': return new _.pdl.OperationType();
+            case 'PDL_RangeOf': return new _.pdl.RangeType(this.createBuildableType(constraint.args[0]));
+            case 'PDL_RangeType': return new _.Type('!pdl.range<type>');
+            case 'PDL_Type': return new _.pdl.TypeType();
+            case 'PDL_TypeType': return new _.pdl.TypeType();
+            case 'PDL_Value': return new _.pdl.ValueType();
+            case 'PDL_ValueType': return new _.pdl.ValueType();
+            case 'Ptr_PtrType': return new _.Type('!ptr.ptr');
+            case 'ROCDL_V16BF16Type': return new _.VectorType([16], new _.Type('bf16'));
+            case 'ROCDL_V16F16Type': return new _.VectorType([16], new _.Type('f16'));
+            case 'ROCDL_V16F32Type': return new _.VectorType([16], new _.Type('f32'));
+            case 'ROCDL_V2BF16Type': return new _.VectorType([2], new _.Type('bf16'));
+            case 'ROCDL_V2F16Type': return new _.VectorType([2], new _.Type('f16'));
+            case 'ROCDL_V2F32Type': return new _.VectorType([2], new _.Type('f32'));
+            case 'ROCDL_V2I16Type': return new _.VectorType([2], new _.IntegerType('i16'));
+            case 'ROCDL_V2I32Type': return new _.VectorType([2], new _.IntegerType('i32'));
+            case 'ROCDL_V32BF16Type': return new _.VectorType([32], new _.Type('bf16'));
+            case 'ROCDL_V32F16Type': return new _.VectorType([32], new _.Type('f16'));
+            case 'ROCDL_V32F32Type': return new _.VectorType([32], new _.Type('f32'));
+            case 'ROCDL_V3I32Type': return new _.VectorType([3], new _.IntegerType('i32'));
+            case 'ROCDL_V6I32Type': return new _.VectorType([6], new _.IntegerType('i32'));
+            case 'ROCDL_V8BF16Type': return new _.VectorType([8], new _.Type('bf16'));
+            case 'ROCDL_V8F16Type': return new _.VectorType([8], new _.Type('f16'));
+            case 'ROCDL_V8F32Type': return new _.VectorType([8], new _.Type('f32'));
+            case 'Shape_ExtentTensorType': return new _.Type('tensor<?xindex>');
+            case 'Shape_ShapeType': return new _.Type('!shape.shape');
+            case 'Shape_SizeType': return new _.Type('!shape.size');
+            case 'Shape_ValueShapeType': return new _.Type('!shape.value_shape');
+            case 'Shape_WitnessType': return new _.Type('!shape.witness');
+            case 'StaticShapeTensorOf': return new _.UnrankedTensorType(this.createBuildableType(constraint.args[0][0]));
+            case 'SI16': return new _.IntegerType('si16');
+            case 'SI32': return new _.IntegerType('si32');
+            case 'SI64': return new _.IntegerType('si64');
+            case 'SI8': return new _.IntegerType('si8');
+            case 'SMTFuncType': return new _.Type('!smt.func<() -> ()>');
+            case 'SPIRV_AnyPtr': return new _.Type('!spirv.ptr<i32, StorageBuffer>');
+            case 'SPIRV_BFloat16KHR': return new _.FloatType('bf16');
+            case 'SPIRV_Bool': return new _.IntegerType('i1');
+            case 'SPIRV_Float16': return new _.FloatType('f16');
+            case 'SPIRV_Float32': return new _.FloatType('f32');
+            case 'SPIRV_Int8': return new _.IntegerType('i8');
+            case 'SPIRV_Int16': return new _.IntegerType('i16');
+            case 'SPIRV_Int32': return new _.IntegerType('i32');
+            case 'SPIRV_Int32Vec4': return new _.VectorType([4], new _.IntegerType('i32'));
+            case 'Stream_Channel': return new _.Type('!stream.channel');
+            case 'Stream_Dim': return new _.IndexType();
+            case 'Stream_Offset': return new _.IndexType();
+            case 'Stream_Size': return new _.IndexType();
+            case 'TensorRTRuntime_Context': return new _.Type('!trtrt.context');
+            case 'TensorRTRuntime_Engine': return new _.Type('!trtrt.engine');
+            case 'TensorType': return new _.Type('!tfrt_tensor.tensor');
+            case 'TF_MLRT_FutureType': return new _.Type('!tf_mlrt.tensor');
+            case 'TF32': return new _.Type('tf32');
+            case 'TFAllocatorType': return new _.Type('!tfrt_fallback.tf_allocator');
+            case 'TFDeviceType': return new _.Type('!tf_mlrt.device');
+            case 'TfeControlType': return new _.Type('!tfe.control');
+            case 'TfeTokenType': return new _.Type('!tfe.token');
+            case 'TFFramework_JITCallableType': return new _.Type('!tf_framework.jit_callable');
+            case 'TFFramework_OpKernelContextType': return new _.Type('!tf_framework.op_kernel_context');
+            case 'TFL_Control': return new _.Type('!tfl.control');
+            case 'TFL_Quint8': return new _.Type('!quant.uniform<u8:f32, 1.0>');
+            case 'TFL_Str': return new _.Type('!tf.string');
+            case 'TFR_AttrType': return new _.Type('!tfr.attr');
+            case 'TFR_TensorListType': return new _.Type('!tfr.tensor_list');
+            case 'TFR_TensorType': return new _.Type('!tfr.tensor');
+            case 'TFRT_ChainType': return new _.Type('!tfrt.chain');
+            case 'TFRT_DeviceType': return new _.Type('!tfrt.device');
+            case 'TFRT_Fallback_TFTensorType': return new _.Type('!tfrt_fallback.tf_tensor');
+            case 'TFRT_StringType': return new _.Type('!tfrt.string');
+            case 'TFRT_TensorTypeType': return new _.Type('!tfrt.tensor_type');
+            case 'TFTensorType': return new _.Type('!tfrt_fallback.tf_tensor');
+            case 'Torch_BoolType': return new _.Type('!torch.bool');
+            case 'Torch_DeviceType': return new _.Type('!torch.Device');
+            case 'Torch_FloatType': return new _.Type('!torch.float');
+            case 'Torch_GeneratorType': return new _.Type('!torch.Generator');
+            case 'Torch_IntType': return new _.Type('!torch.int');
+            case 'Torch_LinearParamsType': return new _.Type('!torch.LinearParams');
+            case 'Torch_NoneType': return new _.Type('!torch.none');
+            case 'Torch_NumberType': return new _.Type('!torch.number');
+            case 'Torch_StringType': return new _.Type('!torch.str');
+            case 'Transform_AffineMapParamType': return new _.Type('!transform.affine_map');
+            case 'Transform_AnyOpType': return new _.Type('!transform.any_op');
+            case 'Transform_AnyParamType': return new _.Type('!transform.any_param');
+            case 'Transform_AnyValue': return new _.Type('!transform.any_value');
+            case 'Transform_AnyValueType': return new _.Type('!transform.any_value');
+            case 'Transform_ParamType': return new _.Type('!transform.param<i64>');
+            case 'Transform_TypeParamType': return new _.Type('!transform.type');
+            case 'TransformHandleTypeInterface': return new _.Type('!transform.any_op');
+            case 'TestTransformTestDialectParamType': return new _.Type('!transform.test_dialect_param');
+            case 'TS_FixedRankShape': return new _.OpaqueType('ts', `.fixed_rank_shape.${constraint.args[0].name}`);
+            case 'TS_PartialShape': return new _.Type('!ts.partial_shape');
+            case 'TS_Shape': return new _.Type('!ts.shape');
+            case 'TTG_AsyncToken': return new _.Type('!ttg.async.token');
+            case 'UI16': return new _.IntegerType('ui16');
+            case 'UI32': return new _.IntegerType('ui32');
+            case 'UI64': return new _.IntegerType('ui64');
+            case 'UI8': return new _.IntegerType('ui8');
+            case 'Util_BufferType': return new _.Type('!util.buffer');
+            case 'Util_Offset': return new _.IndexType();
+            case 'Util_Size': return new _.IndexType();
+            case 'VM_CondValue': return new _.IntegerType('i32');
+            case 'VM_RefType': return new _.Type('!vm.ref<?>');
+            case 'XeGPU_Nbarrier': return new _.Type('!xegpu.nbarrier');
+            case 'XLA_BufferType': return new _.Type('!xla_framework.buffer');
+            case 'XLAFramework_BufferType': return new _.Type('!xla_framework.buffer');
+            default: return null;
+        }
     }
 
-    // Apply traits after parsing assembly format directives
-    // Traits like AllTypesMatch for type inference, AttrSizedOperandSegments for segment sizes
-    _applyTraits(parser, op, opInfo, ctx) {
-        if (!opInfo.metadata?.traits) {
+    inferResultTypes(op, vars) {
+        const metadata = op.name.getRegisteredInfo()?.metadata;
+        if (!metadata?.results) {
             return;
         }
-        for (const trait of opInfo.metadata.traits) {
-            // trait.type is parsed by parseConstraint in getOperation -> { name, args }
-            const traitName = trait.type?.name;
-            if (traitName && this._customTraits.has(traitName)) {
-                const applyFn = this._customTraits.get(traitName);
-                applyFn(parser, op, opInfo, trait.type, ctx);
+        // If type(results) was used in the format, all result types were explicitly parsed
+        if (vars.has('results') && vars.get('results').types.length > 0) {
+            if (op.types.length === 0) {
+                op.addTypes(vars.get('results').types);
             }
-        }
-    }
-
-    // AllTypesMatch<['value', 'result']> - infer result type from typed attribute
-    _applyAllTypesMatch(parser, op, opInfo, traitType) {
-        if (op.types.length > 0) {
             return;
         }
-        // traitType.args[0] contains the array of names
-        const names = traitType.args?.[0];
-        if (!Array.isArray(names) || !names.includes('result')) {
-            return;
-        }
-        // Find the attribute that's tied to the result
-        for (const argName of names) {
-            if (argName !== 'result' && opInfo.metadata.attributes) {
-                const attrMeta = opInfo.metadata.attributes.find((a) => a.name === argName);
-                if (attrMeta) {
-                    const attr = op.attributes.get(argName);
-                    if (attr && attr.type) {
-                        op.addTypes([attr.type]);
-                        return;
+        const operandNames = metadata.operands?.map((o) => o.name) || [];
+        // Build result types in metadata order
+        const orderedTypes = [];
+        // Track current offset in op.types for custom directive handling
+        let customDirectiveOffset = 0;
+        // Iterate over each result in metadata order
+        for (const resultInfo of metadata.results) {
+            // If this result was parsed from assembly format, use those types
+            if (vars.has(resultInfo.name) && vars.get(resultInfo.name).types.length > 0) {
+                const varTypes = vars.get(resultInfo.name).types;
+                orderedTypes.push(...varTypes);
+                customDirectiveOffset += varTypes.length;
+                continue;
+            }
+            const typeName = typeof resultInfo.type === 'string' ? resultInfo.type : resultInfo.type?.name;
+            const isVariadicOrOptional = typeName === 'Variadic' || typeName === 'Optional';
+            // For Variadic/Optional not in vars, check if custom directive added types to op.types
+            if (isVariadicOrOptional && op.types.length > customDirectiveOffset) {
+                // Count how many types belong to this variadic result
+                // (all types from customDirectiveOffset to end, minus types for later results in vars)
+                let typesForLaterResults = 0;
+                for (let i = metadata.results.indexOf(resultInfo) + 1; i < metadata.results.length; i++) {
+                    const laterResult = metadata.results[i];
+                    if (vars.has(laterResult.name) && vars.get(laterResult.name).types.length > 0) {
+                        typesForLaterResults += vars.get(laterResult.name).types.length;
+                    }
+                }
+                const variadicCount = op.types.length - customDirectiveOffset - typesForLaterResults;
+                if (variadicCount > 0) {
+                    for (let i = 0; i < variadicCount; i++) {
+                        orderedTypes.push(op.types[customDirectiveOffset + i]);
+                    }
+                    customDirectiveOffset += variadicCount;
+                    continue;
+                }
+            }
+            // Try to resolve from traits
+            let resolved = false;
+            if (metadata.traits) {
+                for (const trait of metadata.traits) {
+                    if (resolved) {
+                        break;
+                    }
+                    // Handle both string and object trait types
+                    const traitName = trait.type?.name;
+                    const traitArgs = trait.type?.args;
+                    // SameOperandsAndResultType: result type = first operand type
+                    if (traitName === 'SameOperandsAndResultType') {
+                        if (op.operands.length > 0 && op.operands[0].type) {
+                            orderedTypes.push(op.operands[0].type);
+                            resolved = true;
+                        }
+                    }
+                    // AllTypesMatch: result type = matched operand/result/attribute type
+                    if (traitName === 'AllTypesMatch') {
+                        const names = traitArgs?.[0];
+                        if (Array.isArray(names) && (names.includes(resultInfo.name) || (resultInfo.name === 'result' && names.includes('result')))) {
+                            const sourceTypes = [];
+                            for (const argName of names) {
+                                if (argName === resultInfo.name) {
+                                    continue;
+                                }
+                                // Check if source is in vars (another parsed result)
+                                if (vars.get(argName) && vars.get(argName).types.length > 0) {
+                                    sourceTypes.push(...vars.get(argName).types);
+                                    break;
+                                }
+                                // Check if source is an operand
+                                const operandMetaIdx = operandNames.indexOf(argName);
+                                if (operandMetaIdx >= 0) {
+                                    const operandMeta = metadata.operands[operandMetaIdx];
+                                    const operandTypeObj = operandMeta?.type;
+                                    const operandTypeName = typeof operandTypeObj === 'string' ? operandTypeObj : (operandTypeObj?.name || '');
+                                    const isVariadic = operandTypeName === 'Variadic' || operandTypeName.startsWith('Variadic<');
+                                    if (isVariadic) {
+                                        for (let j = 0; j < op.operands.length; j++) {
+                                            if (op.operands[j].type) {
+                                                sourceTypes.push(op.operands[j].type);
+                                            }
+                                        }
+                                    } else if (operandMetaIdx < op.operands.length && op.operands[operandMetaIdx].type) {
+                                        sourceTypes.push(op.operands[operandMetaIdx].type);
+                                    }
+                                    if (sourceTypes.length > 0) {
+                                        break;
+                                    }
+                                }
+                                // Check if source is an attribute with a type
+                                if (metadata.attributes) {
+                                    const attrMeta = metadata.attributes.find((a) => a.name === argName);
+                                    if (attrMeta) {
+                                        const attr = op.attributes.get(argName);
+                                        if (attr && attr.type) {
+                                            sourceTypes.push(attr.type);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (sourceTypes.length > 0) {
+                                orderedTypes.push(...sourceTypes);
+                                resolved = true;
+                            }
+                        }
+                    }
+                    // TypesMatchWith: result type = transform(source type)
+                    if (traitName === 'TypesMatchWith') {
+                        const [lhsArg, rhsArg, transformer] = traitArgs || [];
+                        let resultArg = null;
+                        let sourceArg = null;
+                        if ((rhsArg === resultInfo.name || (resultInfo.name === 'result' && rhsArg === 'result'))) {
+                            resultArg = rhsArg;
+                            sourceArg = lhsArg;
+                        } else if ((lhsArg === resultInfo.name || (resultInfo.name === 'result' && lhsArg === 'result'))) {
+                            resultArg = lhsArg;
+                            sourceArg = rhsArg;
+                        }
+                        if (resultArg && sourceArg) {
+                            const sourceTypes = [];
+                            // Check if source is in vars (parsed result or operand type from type($var))
+                            if (vars.has(sourceArg) && vars.get(sourceArg).types.length > 0) {
+                                sourceTypes.push(...vars.get(sourceArg).types);
+                            }
+                            // Check if source is an operand - fall back to operand's value type
+                            if (sourceTypes.length === 0) {
+                                const operands = metadata.operands || [];
+                                let actualOperandIdx = 0;
+                                for (let i = 0; i < operands.length; i++) {
+                                    const operandTypeObj = operands[i].type;
+                                    const operandType = typeof operandTypeObj === 'string' ? operandTypeObj : (operandTypeObj?.name || '');
+                                    const isEnum = /\{[^}]+\}/.test(operandType) || operandType.startsWith('AtomicBinOp') || operandType.startsWith('AtomicOrdering') || operandType.startsWith('LLVM_AtomicOrdering') || operandType.includes('Enum');
+                                    if (operands[i].name === sourceArg) {
+                                        const isVariadicSource = operandType === 'Variadic';
+                                        if (isVariadicSource) {
+                                            for (let j = actualOperandIdx; j < op.operands.length; j++) {
+                                                if (op.operands[j].type) {
+                                                    sourceTypes.push(op.operands[j].type);
+                                                }
+                                            }
+                                        } else if (actualOperandIdx < op.operands.length && op.operands[actualOperandIdx].type) {
+                                            sourceTypes.push(op.operands[actualOperandIdx].type);
+                                        }
+                                        break;
+                                    }
+                                    if (!isEnum) {
+                                        actualOperandIdx++;
+                                    }
+                                }
+                            }
+                            if (sourceTypes.length > 0) {
+                                for (const sourceType of sourceTypes) {
+                                    let resultType = sourceType;
+                                    if (transformer === '::getI1SameShape($_self)') {
+                                        if (sourceType instanceof _.VectorType) {
+                                            resultType = new _.VectorType(sourceType.dimensions, new _.IntegerType('i1'), sourceType.scalableDims);
+                                        } else if (sourceType instanceof mlir.TensorType) {
+                                            resultType = new mlir.TensorType(sourceType.dimensions, new _.IntegerType('i1'));
+                                        } else {
+                                            resultType = new _.IntegerType('i1');
+                                        }
+                                    } else if (transformer && transformer.includes('.getElementType()')) {
+                                        if (sourceType && sourceType.elementType) {
+                                            resultType = sourceType.elementType;
+                                        } else {
+                                            throw new mlir.Error(`Cannot get element type.`);
+                                        }
+                                    } else if (transformer && transformer.includes('getPointeeType')) {
+                                        if (sourceType && sourceType.pointeeType) {
+                                            resultType = sourceType.pointeeType;
+                                        } else {
+                                            throw new mlir.Error(`Cannot get pointee type.`);
+                                        }
+                                    } else if (transformer && transformer.includes('getValAndBoolStructType')) {
+                                        const typeStr = sourceType.toString ? sourceType.toString() : String(sourceType);
+                                        resultType = new _.Type(`!llvm.struct<(${typeStr}, i1)>`);
+                                    } else if (transformer && transformer.includes('.getResults()')) {
+                                        // Extract results from a FunctionType
+                                        if (sourceType instanceof _.FunctionType && sourceType.results) {
+                                            orderedTypes.push(...sourceType.results);
+                                            resolved = true;
+                                            continue; // Already added results, skip single push below
+                                        }
+                                    }
+                                    if (resultType) {
+                                        orderedTypes.push(resultType);
+                                        resolved = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // FirstAttrDerivedResultType: result type = first attribute's type
+                    if (traitName === 'FirstAttrDerivedResultType') {
+                        const firstAttr = metadata.attributes?.[0];
+                        if (firstAttr) {
+                            const attr = op.attributes.get(firstAttr.name);
+                            if (attr && attr.type) {
+                                orderedTypes.push(attr.type);
+                                resolved = true;
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
-
-    // Compute operandSegmentSizes from named operand counts for ops with multiple variadic operands
-    _applyAttrSizedOperandSegments(parser, op, opInfo, trait, ctx) {
-        if (!ctx || !opInfo.metadata?.operands) {
-            return;
-        }
-        const segmentSizes = [];
-        for (const operandMeta of opInfo.metadata.operands) {
-            const entry = ctx.get(operandMeta.name);
-            segmentSizes.push(entry?.operands?.length || 0);
-        }
-        op.addAttribute('operandSegmentSizes', segmentSizes);
-    }
-
-    // TypesMatchWith<'from', 'to', 'transformer'> - infer result type from operand type
-    _applyTypesMatchWith(parser, op, opInfo, traitType) {
-        if (op.types.length > 0) {
-            return;
-        }
-        // traitType.args contains [from, to, transformer]
-        const [from, to, transformer] = traitType.args || [];
-        if (to !== 'result') {
-            return;
-        }
-        // Find source operand type by name
-        const operands = opInfo.metadata?.operands || [];
-        let sourceType = null;
-        for (let i = 0; i < operands.length; i++) {
-            if (operands[i].name === from && i < op.operands.length) {
-                sourceType = op.operands[i].type;
-                break;
+            // For single variadic result matching single variadic operand with same element type, infer from operands
+            if (!resolved && resultInfo.type?.name === 'Variadic' &&
+                metadata.results?.length === 1 && metadata.operands?.length === 1) {
+                const resultElementType = resultInfo.type.args?.[0]?.name;
+                const operandInfo = metadata.operands[0];
+                if (operandInfo.type?.name === 'Variadic' &&
+                    operandInfo.type.args?.[0]?.name === resultElementType) {
+                    for (const operand of op.operands) {
+                        if (operand.type) {
+                            orderedTypes.push(operand.type);
+                        }
+                    }
+                    resolved = orderedTypes.length > 0;
+                }
+            }
+            // Fallback: try buildable type (skip for variadic/optional)
+            if (!resolved && resultInfo.type && !isVariadicOrOptional) {
+                const type = this.createBuildableType(resultInfo.type);
+                if (type) {
+                    orderedTypes.push(type);
+                }
             }
         }
-        if (!sourceType) {
-            return;
-        }
-        // Apply transformer
-        let resultType = null;
-        if (transformer === '::getI1SameShape($_self)') {
-            // Same shape with i1 element type (comparison ops)
-            if (sourceType instanceof _.VectorType) {
-                resultType = new _.VectorType(sourceType.dimensions, new _.IntegerType('i1'), sourceType.scalableDims);
-            } else if (sourceType instanceof mlir.TensorType) {
-                resultType = new mlir.TensorType(sourceType.dimensions, new _.IntegerType('i1'));
-            } else {
-                resultType = new _.IntegerType('i1');
-            }
-        } else if (transformer === '$_self') {
-            resultType = sourceType;
-        }
-        if (resultType) {
-            op.addTypes([resultType]);
+        // Replace op.types with correctly ordered types
+        if (orderedTypes.length > 0) {
+            op.types.length = 0;
+            op.addTypes(orderedTypes);
         }
     }
 
-    parseType(parser, dialectName) {
-        const typeName = parser.parseOptionalKeyword();
-        if (!typeName) {
-            return null;
-        }
-        let type = `!${dialectName}.${typeName}`;
-        if (parser.match('<')) {
-            type += parser.skip('<');
-        }
-        return new _.Type(type);
-    }
-
-    parseDirective(directive, parser, op, opInfo, directives, i, ctx) {
+    parseDirective(directive, parser, op, opInfo, directives, i, vars) {
         const isVariadic = (type) => {
             if (type.name === 'Variadic' || type.name === 'VariadicOfVariadic') {
                 return true;
@@ -6969,6 +7574,22 @@ _.Dialect = class {
                 // Skip whitespace directives - they're just formatting hints
                 break;
             case 'literal':
+                // Make '[' optional when followed by a variadic operand with buildable type
+                if (directive.value === '[' && !parser.match('[')) {
+                    const nextDir = directives[i + 1];
+                    if (nextDir && nextDir.type === 'operand_ref') {
+                        const operandMeta = opInfo.metadata?.operands?.find((o) => o.name === nextDir.name);
+                        if (operandMeta && isVariadic(operandMeta.type)) {
+                            // Skip '[' and mark to skip ']' later
+                            vars.set('_skipClosingBracket', true);
+                            break;
+                        }
+                    }
+                }
+                if (directive.value === ']' && vars.get('_skipClosingBracket')) {
+                    vars.delete('_skipClosingBracket');
+                    break;
+                }
                 parser.expect(null, directive.value);
                 break;
             case 'region_ref': {
@@ -7068,19 +7689,17 @@ _.Dialect = class {
                 const isVariadicOp = input ? isVariadic(input.type) : false;
                 const isVariadicOfVariadicOp = input ? isVariadicOfVariadic(input.type) : false;
                 const isOptionalOp = input ? isOptional(input.type) : false;
-                // Check for buildable types (Index, I32, etc.)
-                const buildableTypes = new Set(['Index', 'I1', 'I8', 'I16', 'I32', 'I64', 'SI8', 'SI16', 'SI32', 'SI64', 'UI8', 'UI16', 'UI32', 'UI64', 'F16', 'F32', 'F64', 'BF16', 'F80', 'F128']);
+                // Check for buildable types using createType
                 let buildableType = null;
-                if (isVariadicOp && input?.type?.args?.[0]?.name && buildableTypes.has(input.type.args[0].name)) {
-                    buildableType = input.type.args[0].name.toLowerCase();
-                } else if (input?.type?.name && buildableTypes.has(input.type.name)) {
-                    buildableType = input.type.name.toLowerCase();
+                if (isVariadicOp && input?.type?.args?.[0]) {
+                    buildableType = this.createBuildableType(input.type.args[0]);
+                } else if (input?.type) {
+                    buildableType = this.createBuildableType(input.type);
                 }
-                // Get or create ctx entry for this operand
-                if (!ctx.has(name)) {
-                    ctx.set(name, { operands: [], types: [] });
+                if (!vars.has(name)) {
+                    vars.set(name, { operands: [], types: [] });
                 }
-                const entry = ctx.get(name);
+                const entry = vars.get(name);
                 if (isVariadicOfVariadicOp) {
                     // Parse grouped operands: (op, op), (), (op)
                     do {
@@ -7105,6 +7724,20 @@ _.Dialect = class {
                             if (!parser.parseOptionalComma()) {
                                 break;
                             }
+                        } else if (buildableType && (parser.match('int') || parser.match('keyword', '-'))) {
+                            // Handle integer literals for buildable integer types (e.g., I32)
+                            let value = '';
+                            if (parser.accept('keyword', '-')) {
+                                value = '-';
+                            }
+                            value += parser.expect('int');
+                            entry.operands.push({ name: value, literal: true });
+                            if (buildableType) {
+                                entry.types.push(buildableType);
+                            }
+                            if (!parser.parseOptionalComma()) {
+                                break;
+                            }
                         } else {
                             break;
                         }
@@ -7114,13 +7747,22 @@ _.Dialect = class {
                     if (buildableType) {
                         entry.types.push(buildableType);
                     }
+                } else if (buildableType && (parser.match('int') || parser.match('keyword', '-'))) {
+                    // Handle integer literals for buildable integer types (e.g., I32)
+                    let value = '';
+                    if (parser.accept('keyword', '-')) {
+                        value = '-';
+                    }
+                    value += parser.expect('int');
+                    entry.operands.push({ name: value, literal: true });
+                    entry.types.push(buildableType);
                 } else if (parser.match('{')) {
                     // Check if this is a region, not an operand
                     const isActualOperand = opInfo.metadata?.operands?.some((inp) => inp.name === name);
                     if (!isActualOperand) {
                         const regionMeta = opInfo.metadata?.regions?.find((r) => r.name === name);
                         const isVariadicRegion = regionMeta?.type?.name === 'VariadicRegion';
-                        const isIsolated = op.info.hasTrait('IsolatedFromAbove');
+                        const isIsolated = op.name.hasTrait('IsolatedFromAbove');
                         if (isVariadicRegion) {
                             do {
                                 parser.parseRegion(op.addRegion(), undefined, isIsolated);
@@ -7151,11 +7793,11 @@ _.Dialect = class {
                 break;
             }
             case 'operands': {
-                if (!ctx.has('operands')) {
-                    ctx.set('operands', { operands: [], types: [] });
+                if (!vars.has('operands')) {
+                    vars.set('operands', { operands: [], types: [] });
                 }
                 const operandsList = parser.parseOperandList();
-                ctx.get('operands').operands.push(...operandsList);
+                vars.get('operands').operands.push(...operandsList);
                 break;
             }
             case 'results': {
@@ -7170,8 +7812,8 @@ _.Dialect = class {
                 if (!directive.args || directive.args.length === 0) {
                     // Bare type directive - parse types for operands
                     const types = parser.parseTypeListNoParens();
-                    if (ctx.has('operands')) {
-                        ctx.get('operands').types.push(...types);
+                    if (vars.has('operands')) {
+                        vars.get('operands').types.push(...types);
                     }
                     break;
                 }
@@ -7182,7 +7824,8 @@ _.Dialect = class {
                         const attrName = arg.substring(1);
                         const attr = parser.parseAttribute();
                         if (attr) {
-                            op.addAttribute(attrName, attr.value || attr);
+                            // Store full attribute object to preserve .type for FirstAttrDerivedResultType
+                            op.addAttribute(attrName, attr);
                         }
                         break;
                     }
@@ -7219,23 +7862,25 @@ _.Dialect = class {
                 } else if (resultMeta) {
                     isOptionalType = isOptional(resultMeta.type);
                 }
-                // Ensure ctx entry exists
-                if (!ctx.has(name)) {
-                    ctx.set(name, { operands: [], types: [] });
+                if (!vars.has(name)) {
+                    vars.set(name, { operands: [], types: [] });
                 }
-                const entry = ctx.get(name);
+                const entry = vars.get(name);
                 if (isResult || name === 'results') {
-                    // Result type - add to op.types
+                    // Result type - add to op.types and track in entry.types
                     if (isVariadicType || name === 'results') {
                         const types = parser.parseTypeListNoParens();
+                        entry.types.push(...types);
                         op.addTypes(types);
                     } else if (isOptionalType && op.types.length === 0) {
                         const type = parser.parseOptionalType();
                         if (type) {
+                            entry.types.push(type);
                             op.addTypes([type]);
                         }
                     } else {
                         const type = this.parseCustomTypeWithFallback(parser, resultMeta?.type);
+                        entry.types.push(type);
                         op.addTypes([type]);
                     }
                 } else if (isVariadicOfVariadicType) {
@@ -7254,7 +7899,9 @@ _.Dialect = class {
                     entry.types.push(...parser.parseTypeListNoParens());
                 } else if (entry.operands.length > 0) {
                     // Single operand - parse one type per operand
+                    // Clear any previously inferred (buildable) types since explicit type is parsed
                     const type = this.parseCustomTypeWithFallback(parser, operandMeta?.type);
+                    entry.types = [];
                     for (let j = 0; j < entry.operands.length; j++) {
                         entry.types.push(type);
                     }
@@ -7320,16 +7967,32 @@ _.Dialect = class {
                 // Distribute input types to operands in metadata order
                 let typeIndex = 0;
                 for (const operandMeta of opInfo.metadata?.operands || []) {
-                    if (ctx.has(operandMeta.name)) {
-                        const entry = ctx.get(operandMeta.name);
+                    if (vars.has(operandMeta.name)) {
+                        const entry = vars.get(operandMeta.name);
                         for (let j = 0; j < entry.operands.length && typeIndex < type.inputs.length; j++) {
                             entry.types.push(type.inputs[typeIndex]);
                             typeIndex++;
                         }
                     }
                 }
-                // Assign result types
-                op.addTypes(type.results.map((t) => t.toString()));
+                op.addTypes(type.results);
+                // Track result types - second arg is typically the result (e.g., $outputs or results)
+                if (directive.args && directive.args.length > 1) {
+                    const resultArg = directive.args[1];
+                    if (resultArg) {
+                        // Handle both $name and name (without $)
+                        const resultName = resultArg.startsWith('$') ? resultArg.substring(1) : resultArg;
+                        if (resultName === 'results') {
+                            // 'results' is a keyword meaning all results - create vars entry
+                            if (!vars.has('results')) {
+                                vars.set('results', { types: [] });
+                            }
+                            vars.get('results').types.push(...type.results);
+                        } else if (vars.has(resultName)) {
+                            vars.get(resultName).types.push(...type.results);
+                        }
+                    }
+                }
                 break;
             }
             case 'custom': {
@@ -7341,33 +8004,46 @@ _.Dialect = class {
                 // Always pass parser and op first, then resolved args
                 const callArgs = [parser, op];
                 for (const arg of directive.args || []) {
-                    if (arg.startsWith('ref($') && arg.endsWith(')')) {
-                        const name = arg.slice(5, -1);
-                        if (!ctx.has(name)) {
-                            ctx.set(name, { operands: [], types: [] });
+                    if (arg.startsWith('ref(type($') && arg.endsWith('))')) {
+                        // ref(type($name)) - reference to the type of an operand
+                        // 'ref(type($' is 10 characters, so slice from index 10 to skip -2 for '))'
+                        const name = arg.slice(10, -2);
+                        if (!vars.has(name)) {
+                            vars.set(name, { operands: [], types: [] });
                         }
-                        callArgs.push(ctx.get(name).operands);
+                        callArgs.push(vars.get(name).types);
+                    } else if (arg.startsWith('ref($') && arg.endsWith(')')) {
+                        const name = arg.slice(5, -1);
+                        // Check if this is an attribute reference
+                        const isAttribute = opInfo.metadata?.attributes?.some((a) => a.name === name);
+                        if (isAttribute) {
+                            // Get attribute value from op.attributes
+                            const attrValue = op.attributes.get(name);
+                            callArgs.push(attrValue);
+                        } else {
+                            // Operand reference - get from ctx
+                            if (!vars.has(name)) {
+                                vars.set(name, { operands: [], types: [] });
+                            }
+                            callArgs.push(vars.get(name).operands);
+                        }
                     } else if (arg.startsWith('type($') && arg.endsWith(')')) {
                         const name = arg.slice(6, -1);
-                        // Check if result or operand
-                        const isResult = opInfo.metadata?.results?.some((r) => r.name === name);
-                        if (isResult) {
-                            callArgs.push(op.types);
-                        } else {
-                            if (!ctx.has(name)) {
-                                ctx.set(name, { operands: [], types: [] });
-                            }
-                            callArgs.push(ctx.get(name).types);
+                        // Always use vars entry for the specific name (result or operand)
+                        // This ensures Optional results like asyncToken are tracked separately
+                        if (!vars.has(name)) {
+                            vars.set(name, { operands: [], types: [] });
                         }
+                        callArgs.push(vars.get(name).types);
                     } else if (arg.startsWith('$')) {
                         const name = arg.slice(1);
                         // Could be operand ref or attribute name
                         const isOperand = opInfo.metadata?.operands?.some((o) => o.name === name);
                         if (isOperand) {
-                            if (!ctx.has(name)) {
-                                ctx.set(name, { operands: [], types: [] });
+                            if (!vars.has(name)) {
+                                vars.set(name, { operands: [], types: [] });
                             }
-                            callArgs.push(ctx.get(name).operands);
+                            callArgs.push(vars.get(name).operands);
                         } else {
                             // Pass attribute name for custom directive to handle
                             callArgs.push(name);
@@ -7440,7 +8116,7 @@ _.Dialect = class {
                         }
                         if (matches) {
                             for (const elem of clause.elements) {
-                                this.parseDirective(elem, parser, op, opInfo, directives, i, ctx);
+                                this.parseDirective(elem, parser, op, opInfo, directives, i, vars);
                             }
                             clause.parsed = true;
                             progress = true;
@@ -7467,60 +8143,35 @@ _.Dialect = class {
                         const attrInfo = opInfo.metadata && opInfo.metadata.attributes && opInfo.metadata.attributes.find((attr) => attr.name === firstElem.name);
                         const attrType = attrInfo ? attrInfo.type : null;
                         // Check if attribute type is an array (TypedArrayAttrBase, ArrayAttr, etc.)
-                        const isArrayAttr = (function checkArrayAttr(t) {
-                            if (!t) {
-                                return false;
-                            }
-                            if (typeof t === 'string') {
-                                return /ArrayAttr|TypedArrayAttrBase/.test(t);
-                            }
-                            if (t.name && /ArrayAttr|TypedArrayAttrBase/.test(t.name)) {
-                                return true;
-                            }
-                            if (t.args && Array.isArray(t.args)) {
-                                return t.args.some((arg) => checkArrayAttr(arg));
-                            }
-                            return false;
-                        })(attrType);
-                        const isIntegerAttr = (function checkIntAttr(t) {
-                            if (!t) {
-                                return false;
-                            }
-                            if (typeof t === 'string') {
-                                return /I\d+Attr|SI\d+Attr|UI\d+Attr|IntegerAttr|IndexAttr/.test(t);
-                            }
-                            if (t.name && /I\d+Attr|SI\d+Attr|UI\d+Attr|IntegerAttr|IndexAttr/.test(t.name)) {
-                                return true;
-                            }
-                            if (t.args && Array.isArray(t.args)) {
-                                return t.args.some((arg) => checkIntAttr(arg));
-                            }
-                            return false;
-                        })(attrType);
-                        const isElementsAttr = (function checkElementsAttr(t) {
-                            if (!t) {
-                                return false;
-                            }
-                            if (typeof t === 'string') {
-                                return /ElementsAttr|DenseElementsAttr|SparseElementsAttr|DenseResourceElementsAttr/.test(t);
-                            }
-                            if (t.name && /ElementsAttr|DenseElementsAttr|SparseElementsAttr|DenseResourceElementsAttr/.test(t.name)) {
-                                return true;
-                            }
-                            if (t.args && Array.isArray(t.args)) {
-                                return t.args.some((arg) => checkElementsAttr(arg));
-                            }
-                            return false;
-                        })(attrType);
+                        // Handle both string types ("OptionalAttr<StrAttr>") and object types ({name: "OptionalAttr", args: [...]})
+                        let elementType = attrType;
+                        const getTypeName = (t) => typeof t === 'string' ? t : t?.name;
+                        const typeContains = (t, pattern) => {
+                            const name = typeof t === 'string' ? t : t?.name;
+                            return name && name.includes(pattern);
+                        };
+                        // Unwrap wrapper types
+                        if (typeContains(elementType, 'OptionalAttr')) {
+                            elementType = typeof elementType === 'string' ? elementType.replace(/OptionalAttr<(.+)>/, '$1') : elementType.args?.[0];
+                        }
+                        if (typeContains(elementType, 'DefaultValuedAttr') || typeContains(elementType, 'DefaultValuedStrAttr')) {
+                            elementType = typeof elementType === 'string' ? elementType.replace(/DefaultValuedAttr<(.+?)(?:,.*?)?>/, '$1') : elementType.args?.[0];
+                        }
+                        if (typeContains(elementType, 'ConfinedAttr')) {
+                            elementType = typeof elementType === 'string' ? elementType.replace(/ConfinedAttr<(.+?)(?:,.*?)?>/, '$1') : elementType.args?.[0];
+                        }
+                        const typeName = getTypeName(elementType);
                         let shouldTryParse = false;
-                        if (isArrayAttr) {
+                        if (typeContains(elementType, 'TypedArrayAttrBase') || typeContains(elementType, 'ArrayAttr')) {
                             shouldTryParse = parser.match('[');
-                        } else if (isIntegerAttr) {
+                        } else if (typeName && /^[SU]?I\d+Attr$|^IntegerAttr$|^IndexAttr$/.test(typeName)) {
                             shouldTryParse = parser.match('int') || parser.match('-');
-                        } else if (isElementsAttr) {
+                        } else if (typeContains(elementType, 'ElementsAttr')) {
                             // ElementsAttr values start with specific keywords: dense, sparse, array, dense_resource
                             shouldTryParse = parser.match('id', 'dense') || parser.match('id', 'sparse') ||
                                 parser.match('id', 'array') || parser.match('id', 'dense_resource');
+                        } else if (typeName === 'StrAttr' || typeName === 'StringAttr') {
+                            shouldTryParse = parser.match('string');
                         } else {
                             shouldTryParse = parser.match('id') || parser.match('#') || parser.match('@') || parser.match('string') || parser.match('[') || parser.match('int');
                         }
@@ -7588,7 +8239,7 @@ _.Dialect = class {
                     // If shouldParse === 'skip_first', the custom directive already parsed the first element
                     const startIdx = shouldParse === 'skip_first' ? 1 : 0;
                     for (let elemIdx = startIdx; elemIdx < directive.elements.length; elemIdx++) {
-                        this.parseDirective(directive.elements[elemIdx], parser, op, opInfo, directive.elements, elemIdx, ctx);
+                        this.parseDirective(directive.elements[elemIdx], parser, op, opInfo, directive.elements, elemIdx, vars);
                     }
                 }
                 break;
@@ -7644,19 +8295,19 @@ _.Dialect = class {
                 if (matchedFirst) {
                     const startIdx = customDirectiveHandledFirst ? 1 : 0;
                     for (let elemIdx = startIdx; elemIdx < directive.firstAlt.length; elemIdx++) {
-                        this.parseDirective(directive.firstAlt[elemIdx], parser, op, opInfo, directive.firstAlt, elemIdx, ctx);
+                        this.parseDirective(directive.firstAlt[elemIdx], parser, op, opInfo, directive.firstAlt, elemIdx, vars);
                     }
                 } else if (directive.secondOptional) {
                     const secondElem = directive.secondAlt.find((e) => e.type !== 'whitespace');
                     const matchedSecond = secondElem && checkMatch(secondElem);
                     if (matchedSecond) {
                         for (const elem of directive.secondAlt) {
-                            this.parseDirective(elem, parser, op, opInfo, directive.secondAlt, 0, ctx);
+                            this.parseDirective(elem, parser, op, opInfo, directive.secondAlt, 0, vars);
                         }
                     }
                 } else if (directive.secondAlt && directive.secondAlt.length > 0) {
                     for (const elem of directive.secondAlt) {
-                        this.parseDirective(elem, parser, op, opInfo, directive.secondAlt, 0, ctx);
+                        this.parseDirective(elem, parser, op, opInfo, directive.secondAlt, 0, vars);
                     }
                 }
                 break;
@@ -7679,61 +8330,58 @@ _.Dialect = class {
         if (result.compatibility === undefined && opInfo.metadata.assemblyFormat) {
             result.compatibility = true;
         }
-        // ctx is a Map: name -> { operands: [], types: [] }
-        // Resolution happens at END via genParserTypeResolution (line 1425)
-        const ctx = new Map();
-        // Initialize from metadata
+        const vars = new Map();
         for (const input of opInfo.metadata?.operands || []) {
-            ctx.set(input.name, { operands: [], types: [] });
+            vars.set(input.name, { operands: [], types: [] });
         }
         for (const resultInfo of opInfo.metadata?.results || []) {
-            ctx.set(resultInfo.name, { types: [] });
+            vars.set(resultInfo.name, { types: [] });
         }
-        // Parse all directives
         const directives = opInfo.directives || [];
         for (let i = 0; i < directives.length; i++) {
-            this.parseDirective(directives[i], parser, result, opInfo, directives, i, ctx);
+            this.parseDirective(directives[i], parser, result, opInfo, directives, i, vars);
         }
-        // Resolve all operands at END in one pass
-        for (const [, vars] of ctx) {
-            if (vars.operands?.length > 0 && vars.types?.length > 0) {
-                parser.resolveOperands(vars.operands, vars.types, result.operands);
-            } else if (vars.operands?.length > 0 && result.types.length > 0) {
+        for (const [, v] of vars) {
+            if (v.operands?.length > 0 && v.types?.length > 0) {
+                parser.resolveOperands(v.operands, v.types, result.operands);
+            } else if (v.operands?.length > 0 && result.types.length > 0) {
                 // SameOperandsAndResultType: use result type for operands
-                const types = vars.operands.map(() => result.types[0]);
-                parser.resolveOperands(vars.operands, types, result.operands);
-            } else if (vars.operands?.length > 0) {
+                const types = v.operands.map(() => result.types[0]);
+                parser.resolveOperands(v.operands, types, result.operands);
+            } else if (v.operands?.length > 0) {
                 // No explicit type - resolve from scope (type from definition)
-                for (const operand of vars.operands) {
+                for (const operand of v.operands) {
                     parser.resolveOperand(operand, null, result.operands);
                 }
             }
         }
-        // Apply traits (AttrSizedOperandSegments, TypesMatchWith, etc.)
-        this._applyTraits(parser, result, opInfo, ctx);
-        // Fallback: infer result types from buildable type constraints
-        if (result.types.length === 0 && opInfo.metadata.results) {
-            const concreteTypes = new Map([
-                ['Index', 'index'], ['I1', 'i1'], ['I8', 'i8'], ['I16', 'i16'], ['I32', 'i32'], ['I64', 'i64'],
-                ['SI8', 'si8'], ['SI16', 'si16'], ['SI32', 'si32'], ['SI64', 'si64'],
-                ['UI8', 'ui8'], ['UI16', 'ui16'], ['UI32', 'ui32'], ['UI64', 'ui64'],
-                ['F16', 'f16'], ['F32', 'f32'], ['F64', 'f64'], ['BF16', 'bf16'], ['F80', 'f80'], ['F128', 'f128'],
-                ['Torch_IntType', '!torch.int'], ['Torch_FloatType', '!torch.float'], ['Torch_BoolType', '!torch.bool'],
-                ['Torch_StringType', '!torch.str'], ['Torch_NoneType', '!torch.none'], ['Torch_DeviceType', '!torch.Device'],
-                ['Torch_NumberType', '!torch.number']
-            ]);
-            const inferredTypes = [];
-            for (const resultInfo of opInfo.metadata.results) {
-                const typeName = resultInfo.type?.name;
-                if (typeName && concreteTypes.has(typeName)) {
-                    inferredTypes.push(new _.Type(concreteTypes.get(typeName)));
-                }
+        // AttrSizedOperandSegments trait
+        if (vars && opInfo.metadata?.operands && result.name.hasTrait('AttrSizedOperandSegments')) {
+            const segmentSizes = [];
+            for (const operandMeta of opInfo.metadata.operands) {
+                const entry = vars.get(operandMeta.name);
+                segmentSizes.push(entry?.operands?.length || 0);
             }
-            if (inferredTypes.length > 0) {
-                result.addTypes(inferredTypes);
-            }
+            result.addAttribute('operandSegmentSizes', segmentSizes);
         }
+        this.inferResultTypes(result, vars);
         return true;
+    }
+
+    parseType(parser, dialect) {
+        const mnemonic = parser.parseOptionalKeyword();
+        if (mnemonic) {
+            let type = `!${dialect}.${mnemonic}`;
+            if (parser.match('<')) {
+                type += parser.skip('<');
+            }
+            return new _.Type(type);
+        }
+        return null;
+    }
+
+    parseAttribute(/* parser, type */) {
+        return null;
     }
 
     parseCustomTypeWithFallback(parser, type) {
@@ -7762,34 +8410,7 @@ _.Dialect = class {
                 return new _.TypedAttr(value, null);
             }
         }
-        return parser.parseOptionalAttribute(type);
-    }
-
-    // Helper methods for type constraints
-    _isVariadic(type) {
-        if (!type) {
-            return false;
-        }
-        if (type.name === 'Variadic' || type.name === 'VariadicOfVariadic') {
-            return true;
-        }
-        if (Array.isArray(type.args) && type.args.length > 0) {
-            return this._isVariadic(type.args[0]);
-        }
-        return false;
-    }
-
-    _isOptional(type) {
-        if (!type) {
-            return false;
-        }
-        if (type.name === 'Optional') {
-            return true;
-        }
-        if (Array.isArray(type.args) && type.args.length > 0) {
-            return this._isOptional(type.args[0]);
-        }
-        return false;
+        return parser.parseOptionalAttribute(null);
     }
 
     parseOptionalAttr(parser, type) {
@@ -7869,42 +8490,11 @@ _.Dialect = class {
     }
 
     parseSymbolRefAttr(parser) {
-        const value = parser.parseOptionalSymbolName();
-        if (value) {
-            // Handle scoped/nested symbol references like @module::@function
-            let fullSymbol = value;
-            while (parser.accept('::')) {
-                if (parser.match('@')) {
-                    const nested = parser.parseOptionalSymbolName();
-                    if (nested) {
-                        fullSymbol += `::@${nested}`;
-                    }
-                } else {
-                    break;
-                }
-            }
-            return new _.SymbolRefAttr(fullSymbol);
-        }
-        return null;
+        return parser.parseAttribute();
     }
 
     parseFlatSymbolRefAttr(parser) {
         return this.parseSymbolRefAttr(parser);
-    }
-
-    parseIntegerAttr(typeName, parser) {
-        const type = new _.PrimitiveType(typeName);
-        return parser.parseAttribute(type);
-    }
-
-    parseFloatAttr(typeName, parser) {
-        const type = new _.PrimitiveType(typeName);
-        return parser.parseAttribute(type);
-    }
-
-    parseStrAttr(parser) {
-        const type = new _.PrimitiveType('string');
-        return parser.parseAttribute(type);
     }
 
     // custom<DynamicIndexList>($dynamic_operands, $static_attr, $scalable_attr?, "Delimiter::Paren"?)
@@ -8106,7 +8696,6 @@ _.Dialect = class {
             }
             parser.parseRBrace();
         } while (parser.parseOptionalComma());
-        // Resolve operands
         const indexType = new _.IndexType();
         const i64Type = new _.IntegerType('i64');
         parser.resolveOperands(sourceOffsets, sourceOffsets.map(() => i64Type), op.operands);
@@ -8114,7 +8703,6 @@ _.Dialect = class {
         parser.resolveOperand(targetSize, indexType, op.operands);
         parser.resolveOperands(targetOffsets, targetOffsets.map(() => indexType), op.operands);
         parser.resolveOperands(targetLengths, targetLengths.map(() => indexType), op.operands);
-        // Set attributes
         if (sourceScope) {
             op.addAttribute('source_scope', sourceScope);
         }
@@ -8174,7 +8762,6 @@ _.Dialect = class {
             }
             parser.parseRBrace();
         } while (parser.parseOptionalComma());
-        // Resolve operands
         const indexType = new _.IndexType();
         const i64Type = new _.IntegerType('i64');
         parser.resolveOperands(sourceOffsets, sourceOffsets.map(() => i64Type), op.operands);
@@ -8183,7 +8770,6 @@ _.Dialect = class {
         parser.resolveOperands(targetOffsets, targetOffsets.map(() => indexType), op.operands);
         parser.resolveOperands(targetEnds, targetEnds.map(() => indexType), op.operands);
         parser.resolveOperands(targetLengths, targetLengths.map(() => indexType), op.operands);
-        // Set attributes
         if (sourceScope) {
             op.addAttribute('source_scope', sourceScope);
         }
@@ -8238,7 +8824,6 @@ _.Dialect = class {
             targetOffsets.push(parser.parseOperand());
             parser.parseRSquare();
         } while (parser.parseOptionalComma());
-        // Resolve operands
         const indexType = new _.IndexType();
         const i64Type = new _.IntegerType('i64');
         parser.resolveOperand(source, sourceType, op.operands);
@@ -8246,7 +8831,6 @@ _.Dialect = class {
         parser.resolveOperands(sourceOffsets, sourceOffsets.map(() => indexType), op.operands);
         parser.resolveOperands(sourceLengths, sourceLengths.map(() => indexType), op.operands);
         parser.resolveOperands(targetOffsets, targetOffsets.map(() => i64Type), op.operands);
-        // Set attributes
         if (targetScope) {
             op.addAttribute('target_scope', targetScope);
         }
@@ -8304,7 +8888,6 @@ _.Dialect = class {
             targetOffsets.push(parser.parseOperand());
             parser.parseRSquare();
         } while (parser.parseOptionalComma());
-        // Resolve operands
         const indexType = new _.IndexType();
         const i64Type = new _.IntegerType('i64');
         parser.resolveOperand(source, sourceType, op.operands);
@@ -8313,7 +8896,6 @@ _.Dialect = class {
         parser.resolveOperands(sourceEnds, sourceEnds.map(() => indexType), op.operands);
         parser.resolveOperands(sourceLengths, sourceLengths.map(() => indexType), op.operands);
         parser.resolveOperands(targetOffsets, targetOffsets.map(() => i64Type), op.operands);
-        // Set attributes
         if (targetScope) {
             op.addAttribute('target_scope', targetScope);
         }
@@ -8695,6 +9277,136 @@ _.HLODialect = class extends _.Dialect {
             }
         }
     }
+
+    // Shared reduce-op parsing following hlo::parseReduceOp pattern from ref impl
+    // createDimensions: (dims) => attribute - how to store dimensions (DenseI64Array vs tensor)
+    // returnOpName: string - which return op to use (stablehlo.return vs mhlo.return)
+    parseReduceOp(parser, result, createDimensions, returnOpName) {
+        // Parse operands in (%arg0 init: %arg3), (%arg1 init: %arg4) format
+        const unresolvedOperands = [];
+        const unresolvedInitOperands = [];
+        while (true) {
+            if (!parser.parseOptionalLParen()) {
+                break;
+            }
+            const operand = parser.parseOperand();
+            parser.expect('id', 'init');
+            parser.parseColon();
+            const initOperand = parser.parseOperand();
+            parser.parseRParen();
+            unresolvedOperands.push(operand);
+            unresolvedInitOperands.push(initOperand);
+            parser.parseOptionalComma();
+        }
+        const allUnresolved = unresolvedOperands.concat(unresolvedInitOperands);
+
+        // Check for compact "applies" syntax vs region-based syntax
+        if (parser.accept('id', 'applies')) {
+            const innerOpName = parser.parseCustomOperationName();
+            parser.expect('id', 'across');
+            parser.expect('id', 'dimensions');
+            parser.parseEqual();
+            parser.parseLSquare();
+            const dimensions = [];
+            while (!parser.match(']')) {
+                if (parser.match('int')) {
+                    dimensions.push(parser.expect('int'));
+                } else {
+                    throw new mlir.Error(`Expected integer dimension in reduce operation ${parser.location()}`);
+                }
+                if (!parser.parseOptionalComma() && !parser.match(']')) {
+                    throw new mlir.Error(`Expected ',' or ']' in dimensions list ${parser.location()}`);
+                }
+            }
+            parser.parseRSquare();
+            result.addAttribute('dimensions', createDimensions(dimensions));
+            parser.parseOptionalAttrDict(result.attributes);
+            // Parse function type: (input types) -> result types
+            if (parser.parseOptionalColon()) {
+                const type = parser.parseType();
+                if (type instanceof _.FunctionType) {
+                    parser.resolveOperands(allUnresolved, type.inputs, result.operands);
+                    result.addTypes(type.results);
+                } else {
+                    const types = Array.isArray(type) ? type : [type];
+                    parser.resolveOperands(allUnresolved, allUnresolved.map((_, i) => types[i] || types[0]), result.operands);
+                    if (parser.parseOptionalArrow()) {
+                        result.addTypes(parser.parseFunctionResultTypes());
+                    }
+                }
+            } else {
+                parser.resolveOperands(allUnresolved, allUnresolved.map(() => null), result.operands);
+            }
+            const region = { blocks: [] };
+            const block = { operations: [], arguments: [] };
+            let tensorType = null;
+            if (result.operands.length > 0 && result.operands[0].type) {
+                const operandType = result.operands[0].type;
+                if (operandType instanceof _.RankedTensorType || operandType instanceof _.UnrankedTensorType) {
+                    tensorType = new _.RankedTensorType([], operandType.elementType);
+                }
+            }
+            block.arguments.push({ value: '%lhs', type: tensorType });
+            block.arguments.push({ value: '%rhs', type: tensorType });
+            const innerOp = new _.OperationState(null, innerOpName);
+            innerOp.operands.push(new _.Value('%lhs', tensorType));
+            innerOp.operands.push(new _.Value('%rhs', tensorType));
+            if (tensorType) {
+                innerOp.addTypes([tensorType]);
+            }
+            block.operations.push(_.Operation.create(innerOp));
+            const returnOp = new _.OperationState(null, this.getOperation(returnOpName));
+            returnOp.operands.push(new _.Value('%0', tensorType));
+            block.operations.push(_.Operation.create(returnOp));
+            region.blocks.push(block);
+            result.regions.push(region);
+            return true;
+        }
+
+        // Non-compact syntax: parse "across dimensions = [...] : type reducer (args) { ... }"
+        parser.expect('id', 'across');
+        parser.expect('id', 'dimensions');
+        parser.parseEqual();
+        parser.parseLSquare();
+        const dimensions = [];
+        while (!parser.match(']')) {
+            if (parser.match('int')) {
+                dimensions.push(parser.expect('int'));
+            }
+            parser.parseOptionalComma();
+        }
+        parser.parseRSquare();
+        result.addAttribute('dimensions', createDimensions(dimensions));
+        parser.parseOptionalAttrDict(result.attributes);
+        if (parser.parseOptionalColon()) {
+            const type = parser.parseType();
+            if (type instanceof _.FunctionType) {
+                parser.resolveOperands(allUnresolved, type.inputs, result.operands);
+                result.addTypes(type.results);
+            } else {
+                const types = Array.isArray(type) ? type : [type];
+                parser.resolveOperands(allUnresolved, types, result.operands);
+            }
+        }
+        parser.expect('id', 'reducer');
+        // Parse block arguments: (%lhs : type, %rhs : type) (%linit : type, %rinit : type)
+        const regionArgs = [];
+        while (parser.parseOptionalLParen()) {
+            while (!parser.match(')')) {
+                const value = parser.parseOperand();
+                parser.parseColon();
+                const type = parser.parseType();
+                regionArgs.push({ value, type });
+                if (!parser.parseOptionalComma()) {
+                    break;
+                }
+            }
+            parser.parseRParen();
+        }
+        const region = result.addRegion();
+        parser.parseRegion(region, regionArgs);
+        return true;
+    }
 };
 
 _.StableHLODialect = class extends _.HLODialect {
@@ -8702,27 +9414,6 @@ _.StableHLODialect = class extends _.HLODialect {
     constructor(operations) {
         super(operations, 'stablehlo');
         this.registerCustomDirective('ExponentMantissa', this.parseExponentMantissa.bind(this));
-    }
-
-    // custom<ExponentMantissa>($exponent_bits, $mantissa_bits)
-    parseExponentMantissa(parser, op, exponentAttr, mantissaAttr) {
-        const keyword = parser.expect('id');
-        const match = /^e(\d+)m(\d+)$/.exec(keyword);
-        if (!match) {
-            throw new mlir.Error(`Expected exponent mantissa in format e#m#, got '${keyword}'`);
-        }
-        const exponent = parseInt(match[1], 10);
-        const mantissa = parseInt(match[2], 10);
-        op.addAttribute(exponentAttr, exponent);
-        op.addAttribute(mantissaAttr, mantissa);
-    }
-
-    parseType(parser, dialectName) {
-        const typeName = parser.parseOptionalKeyword();
-        if (typeName === 'token') {
-            return new _.Type(`!${dialectName}.token`);
-        }
-        return null;
     }
 
     parseOperation(parser, result) {
@@ -8738,7 +9429,7 @@ _.StableHLODialect = class extends _.HLODialect {
                 parser.parseRParen();
                 parser.expect('->');
                 const type = parser.parseType();
-                result.addTypes([type.toString()]);
+                result.addTypes([type]);
             } else {
                 // Custom form: {attrs} value : type
                 parser.parseOptionalAttrDict(result.attributes);
@@ -8749,9 +9440,9 @@ _.StableHLODialect = class extends _.HLODialect {
                 // Parse result type - either explicit `: type` or from value's type
                 const types = parser.parseOptionalColonTypeList();
                 if (types.length > 0) {
-                    result.addTypes([types[0].toString()]);
+                    result.addTypes([types[0]]);
                 } else if (value && value.type) {
-                    result.addTypes([value.type.toString()]);
+                    result.addTypes([value.type]);
                 }
             }
             return true;
@@ -8800,161 +9491,30 @@ _.StableHLODialect = class extends _.HLODialect {
             return true;
         }
         if ((result.op === 'stablehlo.reduce' || result.op === 'stablehlo.scan') && parser.match('(')) {
-            return this.parseReduceLikeOp(parser, result);
+            // stablehlo uses DenseI64ArrayAttr for dimensions (like b.getDenseI64ArrayAttr in ref impl)
+            return super.parseReduceOp(parser, result, (dims) => dims, 'stablehlo.return');
         }
         return super.parseOperation(parser, result);
     }
 
-    parseReduceLikeOp(parser, result) {
-        // Handle formats:
-        // 1. (%input init: %init) - single group
-        // 2. (%input1 init: %init1), (%input2 init: %init2) - multiple groups
-        // 3. %operands without parens
-        let unresolvedOperands = [];
-        const parseOneGroup = () => {
-            if (parser.parseOptionalLParen()) {
-                // Parse inputs until we hit 'init:' or ')'
-                while (parser.match('%')) {
-                    unresolvedOperands.push(parser.parseOperand());
-                    if (!parser.parseOptionalComma()) {
-                        break;
-                    }
-                }
-                // Parse init values: init: %init, %init2, ...
-                if (parser.accept('id', 'init')) {
-                    parser.parseColon();
-                    while (parser.match('%')) {
-                        unresolvedOperands.push(parser.parseOperand());
-                        if (!parser.parseOptionalComma()) {
-                            break;
-                        }
-                    }
-                }
-                parser.parseRParen();
-                return true;
-            }
-            return false;
-        };
-        if (parser.match('(')) {
-            // Parse first group
-            parseOneGroup();
-            // Parse additional groups: ), (%input init: %init)
-            while (parser.parseOptionalComma()) {
-                if (!parseOneGroup()) {
-                    // Not a group, might be regular operands
-                    const moreOperands = parser.parseOperandList();
-                    unresolvedOperands = unresolvedOperands.concat(moreOperands);
-                }
-            }
-        } else {
-            // Fallback: no parens, just operand list
-            unresolvedOperands = parser.parseOperandList();
-            while (parser.parseOptionalComma()) {
-                const moreOperands = parser.parseOperandList();
-                unresolvedOperands = unresolvedOperands.concat(moreOperands);
-            }
+    parseType(parser, dialect) {
+        const mnemonic = parser.parseOptionalKeyword();
+        if (mnemonic === 'token') {
+            return new _.Type(`!${dialect}.token`);
         }
-        if (parser.accept('id', 'applies')) {
-            const innerOpName = parser.expect('id');
-            result.addAttribute('body_op', innerOpName);
-            if (parser.accept('id', 'across')) {
-                if (parser.accept('id', 'dimensions')) {
-                    parser.parseOptionalEqual();
-                    const dims = parser.parseAttribute();
-                    result.addAttribute('dimensions', dims);
-                }
-            }
-            if (parser.match('{')) {
-                parser.parseAttributeDict(result.attributes);
-            }
-            parser.resolveOperands(unresolvedOperands, parser.parseOptionalColonTypeList(), result.operands);
-            result.addTypes(parser.parseOptionalArrowTypeList());
-            return true;
-        }
-        if (parser.match('(')) {
-            if (parser.parseOptionalLParen() && parser.match('{')) {
-                let regionCount = 0;
-                while (!parser.match(')')) {
-                    if (regionCount++ > 10) {
-                        throw new mlir.Error(`Too many regions in region-list (>10) - possible infinite loop at ${parser.location()}, current token: '${parser.getToken().value}'`);
-                    }
-                    if (!parser.match('{')) {
-                        throw new mlir.Error(`Expected '{' for region in region-list, got '${parser.getToken().value}' at ${parser.location()}`);
-                    }
-                    const region = result.addRegion();
-                    parser.parseRegion(region);
-                    if (!parser.parseOptionalComma() && !parser.match(')')) {
-                        throw new mlir.Error(`Expected ',' or ')' after region, got '${parser.getToken().value}' at ${parser.location()}`);
-                    }
-                }
-                parser.parseRParen();
-            }
-            if (parser.match('{')) {
-                parser.parseAttributeDict(result.attributes);
-            }
-            parser.resolveOperands(unresolvedOperands, parser.parseOptionalColonTypeList(), result.operands);
-            if (parser.parseOptionalArrow() || parser.accept('id', 'to')) {
-                const types = parser.parseFunctionResultTypes();
-                result.addTypes(types);
-            }
+        throw new mlir.Error(`Unknown '${dialect}' type '${mnemonic}' ${parser.getNameLoc()}`);
+    }
 
-            return true;
+    parseExponentMantissa(parser, op, exponentAttr, mantissaAttr) {
+        const keyword = parser.expect('id');
+        const match = /^e(\d+)m(\d+)$/.exec(keyword);
+        if (!match) {
+            throw new mlir.Error(`Expected exponent mantissa in format e#m#, got '${keyword}'`);
         }
-        if (parser.accept('id', 'across')) {
-            if (parser.accept('id', 'dimensions')) {
-                parser.parseEqual();
-                const dims = parser.parseAttribute();
-                result.addAttribute('dimensions', dims.value);
-            }
-        }
-        if (parser.match('{')) {
-            parser.parseAttributeDict(result.attributes);
-        }
-        // Handle `: (operand-types) -> result-types` functional type format
-        if (parser.parseOptionalColon()) {
-            const type = parser.parseType();
-            if (type instanceof _.FunctionType) {
-                parser.resolveOperands(unresolvedOperands, type.inputs, result.operands);
-                result.addTypes(type.results);
-            } else {
-                const types = Array.isArray(type) ? type : [type];
-                parser.resolveOperands(unresolvedOperands, types, result.operands);
-            }
-        }
-        if (parser.parseOptionalArrow() || parser.accept('id', 'to')) {
-            const types = parser.parseFunctionResultTypes();
-            result.addTypes(types);
-        }
-        if (parser.match('id') && !parser.match('keyword', 'loc')) {
-            const label = parser.expect('id');
-            const region = { blocks: [] };
-            const block = { operations: [], arguments: [], name: label };
-            while (parser.parseOptionalLParen()) {
-                while (!parser.parseOptionalRParen()) {
-                    const value = parser.parseOperand();
-                    parser.parseColon();
-                    const type = parser.parseType();
-                    block.arguments.push({ value, type });
-                    parser.parseOptionalComma();
-                }
-            }
-            parser.parseLBrace();
-            while (!parser.parseOptionalRBrace()) {
-                const innerOp = parser.parseOperation();
-                block.operations.push(innerOp);
-            }
-            block.loc = parser.parseLocation();
-            region.blocks.push(block);
-            result.regions.push(region);
-        } else if (parser.parseOptionalLParen() && parser.match('{')) {
-            const region = result.addRegion();
-            parser.parseRegion(region);
-            parser.parseRParen();
-        } else if (parser.match('{')) {
-            const region = result.addRegion();
-            parser.parseRegion(region);
-        }
-        return true;
+        const exponent = parseInt(match[1], 10);
+        const mantissa = parseInt(match[2], 10);
+        op.addAttribute(exponentAttr, exponent);
+        op.addAttribute(mantissaAttr, mantissa);
     }
 };
 
@@ -9069,6 +9629,8 @@ _.AffineDialect = class extends _.Dialect {
             const unresolvedSyms = parser.parseOperandList('optionalSquare');
             parser.resolveOperands(unresolvedSyms, unresolvedSyms.map(() => indexType), result.operands);
             parser.parseOptionalAttrDict(result.attributes);
+            // Add result type (index)
+            result.addTypes([indexType]);
             return true;
         }
         if (result.op === 'affine.store') {
@@ -9373,6 +9935,7 @@ _.AffineDialect = class extends _.Dialect {
             const resultTypes = [];
             const resultAttrs = [];
             parser.parseFunctionResultList(resultTypes, resultAttrs);
+            result.addTypes(resultTypes);
         }
         if (parser.match('{')) {
             // Pass iv arguments to parseRegion - they become block arguments
@@ -9423,7 +9986,18 @@ _.MemRefDialect = class extends _.Dialect {
     parseOperation(parser, result) {
         if (result.op === 'memref.tensor_load') {
             const unresolvedOperands = parser.parseOperandList();
-            parser.resolveOperands(unresolvedOperands, parser.parseOptionalColonTypeList(), result.operands);
+            const types = parser.parseOptionalColonTypeList();
+            parser.resolveOperands(unresolvedOperands, types, result.operands);
+            // Infer result tensor type from memref operand type
+            if (result.operands.length > 0 && result.operands[0].type) {
+                const memrefType = result.operands[0].type;
+                // Convert memref type to tensor type
+                if (memrefType instanceof _.MemRefType) {
+                    result.addTypes([new _.RankedTensorType(memrefType.shape, memrefType.elementType, null)]);
+                } else if (memrefType instanceof _.UnrankedMemRefType) {
+                    result.addTypes([new _.UnrankedTensorType(memrefType.elementType)]);
+                }
+            }
             return true;
         }
         if (result.op === 'memref.store') {
@@ -9477,7 +10051,7 @@ _.MemRefDialect = class extends _.Dialect {
                 strideInfo.push(parser.parseOperand());
             }
             const types = parser.parseColonTypeList();
-            const indexType = 'index';
+            const indexType = new _.IndexType();
             parser.resolveOperand(srcMemRef, types[0], result.operands);
             const srcIndexTypes = srcIndices.map(() => indexType);
             parser.resolveOperands(srcIndices, srcIndexTypes, result.operands);
@@ -9620,17 +10194,14 @@ _.VectorDialect = class extends _.Dialect {
                 parser.parseRegion(region);
             }
             parser.parseOptionalAttrDict(result.attributes);
-            // Parse types
             const [maskType] = parser.parseOptionalColonTypeList();
             const resultTypes = parser.parseOptionalArrowTypeList();
-            // Resolve operands - append to result.operands
             if (mask) {
                 parser.resolveOperand(mask, maskType, result.operands);
             }
             if (hasPassthru && passthru) {
                 parser.resolveOperand(passthru, resultTypes[0], result.operands);
             }
-            // Resolve results
             result.addTypes(resultTypes);
             return true;
         }
@@ -9648,25 +10219,31 @@ _.VectorDialect = class extends _.Dialect {
     }
 
     parseOuterProductOp(parser, result) {
-        const unresolvedLhs = parser.parseOperand();
-        parser.parseComma();
-        const unresolvedRhs = parser.parseOperand();
-        let unresolvedAcc = null;
-        if (parser.parseOptionalComma()) {
-            unresolvedAcc = parser.parseOperand();
-        }
+        const operandsInfo = parser.parseOperandList();
         parser.parseOptionalAttrDict(result.attributes);
-        if (parser.parseOptionalColon()) {
-            const lhsType = parser.parseType();
-            parser.parseComma();
-            const rhsType = parser.parseType();
-            parser.resolveOperand(unresolvedLhs, lhsType, result.operands);
-            parser.resolveOperand(unresolvedRhs, rhsType, result.operands);
-            if (unresolvedAcc) {
-                // Accumulator type - typically same as result, use rhs type as approximation
-                parser.resolveOperand(unresolvedAcc, rhsType, result.operands);
-            }
+        const tLHS = parser.parseColonType();
+        parser.parseComma();
+        const tRHS = parser.parseType();
+        const vLHS = tLHS instanceof _.VectorType ? tLHS : null;
+        const vRHS = tRHS instanceof _.VectorType ? tRHS : null;
+        let resType = null;
+        if (vRHS) {
+            const scalableDimsRes = [
+                vLHS.scalableDims ? vLHS.scalableDims[0] : false,
+                vRHS.scalableDims ? vRHS.scalableDims[0] : false
+            ];
+            resType = new _.VectorType([vLHS.shape[0], vRHS.shape[0]], vLHS.elementType, scalableDimsRes);
+        } else {
+            // Scalar RHS operand
+            const scalableDimsRes = [vLHS.scalableDims ? vLHS.scalableDims[0] : false];
+            resType = new _.VectorType([vLHS.shape[0]], vLHS.elementType, scalableDimsRes);
         }
+        parser.resolveOperand(operandsInfo[0], tLHS, result.operands);
+        parser.resolveOperand(operandsInfo[1], tRHS, result.operands);
+        if (operandsInfo.length > 2) {
+            parser.resolveOperand(operandsInfo[2], resType, result.operands);
+        }
+        result.addTypes([resType]);
         return true;
     }
 
@@ -9676,12 +10253,14 @@ _.VectorDialect = class extends _.Dialect {
         const unresolvedSource = parser.parseOperand();
         const unresolvedDynIndices = [];
         const indexType = new _.IndexType();
+        let numStaticIndices = 0;
 
         // Parse indices: [0, 1, ...]
         if (parser.parseOptionalLSquare()) {
             while (!parser.match(']')) {
                 if (parser.match('int') || parser.match('number')) {
-                    parser.expect(); // Consume index but don't store (indices are in static_position attribute)
+                    parser.expect(); // Consume index
+                    numStaticIndices++;
                 } else if (parser.match('%')) {
                     const dynIndex = parser.parseOperand();
                     unresolvedDynIndices.push(dynIndex);
@@ -9706,7 +10285,23 @@ _.VectorDialect = class extends _.Dialect {
                 result.addTypes([resultType]);
             } else {
                 // Old syntax: the type after ':' is the source type
+                // Result type is inferred by removing dimensions based on indices
                 parser.resolveOperand(unresolvedSource, resultType, result.operands);
+                // Infer result type from source type and number of indices
+                const numIndices = numStaticIndices + unresolvedDynIndices.length;
+                if (resultType instanceof _.VectorType && numIndices > 0) {
+                    const shape = resultType.shape.slice(numIndices);
+                    if (shape.length === 0) {
+                        // Scalar result
+                        result.addTypes([resultType.elementType]);
+                    } else {
+                        const scalableDims = resultType.scalableDims ? resultType.scalableDims.slice(numIndices) : [];
+                        result.addTypes([new _.VectorType(shape, resultType.elementType, scalableDims)]);
+                    }
+                } else if (resultType instanceof _.VectorType) {
+                    // No indices - result is the same as source
+                    result.addTypes([resultType]);
+                }
             }
             // Resolve dynamic indices with index type
             parser.resolveOperands(unresolvedDynIndices, unresolvedDynIndices.map(() => indexType), result.operands);
@@ -9752,12 +10347,43 @@ _.VectorDialect = class extends _.Dialect {
                 parser.resolveOperand(unresolvedMask, type2, result.operands);
             }
             // For transfer_read, type2 is the result type
-            if (result.types.length > 0) {
-                result.types[0] = type2.toString();
+            // For transfer_write to tensor (not memref), the result is the updated tensor
+            if (result.op === 'vector.transfer_read') {
+                result.addTypes([type2]);
+            } else if (result.op === 'vector.transfer_write' && type2 instanceof _.RankedTensorType) {
+                result.addTypes([type2]);
             }
         }
 
         return true;
+    }
+
+    inferResultTypes(op, vars) {
+        if (op.op === 'vector.shuffle') {
+            const maskAttr = op.attributes.get('mask');
+            if (maskAttr instanceof _.DenseI64ArrayAttr && op.operands.length > 0) {
+                const v1Type = op.operands[0].type;
+                if (v1Type instanceof _.VectorType) {
+                    const maskLength = maskAttr.value.length;
+                    const trailingDims = v1Type.shape.slice(1);
+                    const resultShape = [maskLength, ...trailingDims];
+                    const resultType = new _.VectorType(resultShape, v1Type.elementType, v1Type.scalableDims ? [false, ...v1Type.scalableDims.slice(1)] : []);
+                    op.addTypes([resultType]);
+                    return;
+                }
+            }
+        }
+        if (op.op === 'vector.to_elements' && op.operands.length > 0) {
+            const vecType = op.operands[0].type;
+            if (vecType instanceof _.VectorType) {
+                const elType = vecType.elementType;
+                for (let i = 0; i < vecType.getNumElements(); i++) {
+                    op.addTypes([elType]);
+                }
+                return;
+            }
+        }
+        super.inferResultTypes(op, vars);
     }
 };
 
@@ -9774,12 +10400,9 @@ _.TensorDialect = class extends _.Dialect {
             // Old format (deprecated):
             //   $src $reassociation attr-dict `:` type($src) `into` type($result)
             result.compatibility = true;
-            // Parse operand
             const unresolvedOperand = parser.parseOperand();
-            // Parse reassociation attribute [[...]]
             const reassociation = parser.parseAttribute();
             result.addAttribute('reassociation', reassociation);
-            // Check for new vs old format
             if (parser.accept('id', 'output_shape')) {
                 // New format: parse output_shape dynamic index list
                 this.parseDynamicIndexList(parser, result, ['$output_shape', '$static_output_shape']);
@@ -9810,12 +10433,12 @@ _.TorchDialect = class extends _.Dialect {
         ]);
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (!typeName) {
             return null;
         }
-        let type = `!${dialectName}.${typeName}`;
+        let type = `!${dialect}.${typeName}`;
         if (this.simpleTypes.has(typeName)) {
             return new _.Type(type);
         }
@@ -9937,11 +10560,15 @@ _.IREEDialect = class extends _.Dialect {
         this.registerCustomDirective('ShapedFunctionType', this.parseShapedFunctionType.bind(this));
     }
 
-    parseShapedFunctionType(parser /*, op, args */) {
+    parseShapedFunctionType(parser, op, unresolvedArguments /*, otherArgs */) {
+        const operandTypes = [];
         parser.parseLParen();
         if (!parser.match(')')) {
             do {
-                parser.parseType();
+                const type = parser.parseType();
+                if (type) {
+                    operandTypes.push(type);
+                }
                 if (parser.match('{')) {
                     parser.skip('{');
                 }
@@ -9949,29 +10576,17 @@ _.IREEDialect = class extends _.Dialect {
         }
         parser.parseRParen();
         parser.expect('->');
-        const parseResultTypeOrTied = () => {
-            if (parser.match('%')) {
-                parser.parseOperand();
-                if (parser.accept('id', 'as')) {
-                    parser.parseType();
-                }
-            } else {
-                parser.parseType();
-            }
-            if (parser.match('{')) {
-                parser.skip('{');
-            }
-        };
+        const operands = unresolvedArguments || op.operands;
+        const resultTypes = [];
         if (parser.parseOptionalLParen()) {
             if (!parser.match(')')) {
-                do {
-                    parseResultTypeOrTied();
-                } while (parser.parseOptionalComma());
+                parser.parseShapedResultList(operands, operandTypes, resultTypes, null);
             }
             parser.parseRParen();
         } else {
-            parseResultTypeOrTied();
+            parser.parseShapedResultList(operands, operandTypes, resultTypes, null);
         }
+        op.addTypes(resultTypes);
     }
 
     parseDispatchEntryPoints(parser, op, attrName = 'entry_points') {
@@ -10014,19 +10629,20 @@ _.IREEDialect = class extends _.Dialect {
     }
 
     parseShapedTiedResult(parser, op /*, args */) {
-        //    or: tensor<?x?xf32>{%d0, %d1}
-        let tiedOperand = null;
+        // Parse optional tied operand: %operand as type{dims}
+        // or just: type{dims}
         if (parser.match('%')) {
-            tiedOperand = parser.parseOperand();
+            parser.parseOperand(); // tiedOperand - parsed but not stored in OperationState
             parser.expect('id', 'as');
         }
         const resultType = parser.parseType();
-        const dims = [];
+        op.types.push(resultType); // Only add the type
         if (parser.parseOptionalLBrace()) {
+            const indexType = new _.IndexType();
             while (!parser.match('}')) {
                 if (parser.match('%')) {
                     const dim = parser.parseOperand();
-                    dims.push(dim);
+                    parser.resolveOperand(dim, indexType, op.operands);
                     parser.parseOptionalComma();
                 } else {
                     break;
@@ -10034,8 +10650,6 @@ _.IREEDialect = class extends _.Dialect {
             }
             parser.parseRBrace();
         }
-        // Add result with type and tied operand info
-        op.addTypes([resultType, tiedOperand, dims]);
     }
 
     parseSymbolAlias(parser, op, symNameAttr, aliasAttr) {
@@ -10135,7 +10749,7 @@ _.HALDialect = class extends _.IREEDialect {
         this.registerCustomDirective('WorkgroupCountRegion', this.parseWorkgroupCountRegion.bind(this));
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (!typeName) {
             return null;
@@ -10143,7 +10757,7 @@ _.HALDialect = class extends _.IREEDialect {
         if (this.simpleTypes.has(typeName)) {
             // Note: !hal.buffer{%size} syntax is handled by custom<SizeAwareType> directive,
             // not by the type parser. The type parser just returns the base type.
-            return new _.Type(`!${dialectName}.${typeName}`);
+            return new _.Type(`!${dialect}.${typeName}`);
         }
         return null;
     }
@@ -10478,7 +11092,7 @@ _.HALDialect = class extends _.IREEDialect {
             if (parser.parseOptionalColon()) {
                 const type = parser.parseType();
                 if (type) {
-                    result.addTypes([type.toString()]);
+                    result.addTypes([type]);
                 }
                 if (parser.parseOptionalLBrace()) {
                     const dynamicDimOperands = [];
@@ -10711,6 +11325,17 @@ _.IREECodegenDialect = class extends _.Dialect {
         super(operations, 'iree_codegen');
     }
 
+    inferResultTypes(op, vars) {
+        if (op.op === 'iree_codegen.inner_tiled') {
+            const outputsEntry = vars.get('outputs');
+            if (outputsEntry.types.length > 0) {
+                op.addTypes(outputsEntry.types);
+                return;
+            }
+        }
+        super.inferResultTypes(op, vars);
+    }
+
     parseOperation(parser, result) {
         if (result.op === 'iree_codegen.workgroup_count_hint') {
             const staticSizes = [];
@@ -10769,7 +11394,6 @@ _.HALLoaderDialect = class extends _.Dialect {
             unresolvedLengths.push(parser.parseOperand());
             parser.parseRSquare();
         } while (parser.parseOptionalComma());
-        // Resolve all operands
         const indexType = new _.IndexType();
         for (let i = 0; i < unresolvedBuffers.length; i++) {
             parser.resolveOperand(unresolvedBuffers[i], bufferTypes[i], result.operands);
@@ -10820,16 +11444,25 @@ _.UtilDialect = class extends _.IREEDialect {
         parser.parseRSquare();
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (!typeName) {
             return null;
         }
-        let type = `!${dialectName}.${typeName}`;
         if (this.simpleTypes.has(typeName)) {
+            if (typeName === 'list' && parser.parseOptionalLess()) {
+                let elementType = null;
+                if (parser.accept('?')) {
+                    elementType = new _.util.VariantType();
+                } else {
+                    elementType = parser.parseType();
+                }
+                parser.parseGreater();
+                return new _.util.ListType(elementType);
+            }
+            let type = `!${dialect}.${typeName}`;
             if (parser.match('<')) {
-                const content = parser.skip('<');
-                type += content;
+                type += parser.skip('<');
             }
             return new _.Type(type);
         }
@@ -10935,7 +11568,10 @@ _.UtilDialect = class extends _.IREEDialect {
             }
             const value = parser.parseAttribute();
             result.addAttribute('value', value);
-            if (parser.parseOptionalColon()) {
+            // Use type from attribute if present, otherwise parse explicit type
+            if (value && value.type) {
+                result.addTypes([value.type]);
+            } else if (parser.parseOptionalColon()) {
                 const type = parser.parseType();
                 result.addTypes([type]);
             }
@@ -11105,19 +11741,13 @@ _.UtilDialect = class extends _.IREEDialect {
     }
 
     parseListTypeGet(parser, op, listTypeArr, resultTypeArr) {
-        // custom<ListTypeGet>(type($list), type($result))
-        // Parses: !util.list<T> (-> T)?
         const listType = parser.parseType();
         let elementType = null;
         if (parser.parseOptionalArrow()) {
             elementType = parser.parseType();
-        } else if (listType && listType.value) {
-            const match = listType.value.match(/!util\.list<(.+)>/);
-            if (match) {
-                elementType = new _.Type(match[1]);
-            }
+        } else if (listType instanceof _.util.ListType) {
+            elementType = listType.elementType;
         }
-        // Push types to the arrays
         if (Array.isArray(listTypeArr) && listType) {
             listTypeArr.push(listType);
         }
@@ -11127,22 +11757,16 @@ _.UtilDialect = class extends _.IREEDialect {
     }
 
     parseListTypeSet(parser, op, listTypeArr, valueTypeArr) {
-        // custom<ListTypeSet>(type($list), type($value))
-        // Parses: T -> !util.list<T> or !util.list<T>
         const leadingType = parser.parseType();
         let listType = null;
         let elementType = null;
         if (parser.parseOptionalArrow()) {
             elementType = leadingType;
             listType = parser.parseType();
-        } else if (leadingType && leadingType.value && leadingType.value.includes('!util.list<')) {
+        } else if (leadingType instanceof _.util.ListType) {
             listType = leadingType;
-            const match = leadingType.value.match(/!util\.list<(.+)>/);
-            if (match) {
-                elementType = new _.Type(match[1]);
-            }
+            elementType = leadingType.elementType;
         }
-        // Push types to the arrays
         if (Array.isArray(listTypeArr) && listType) {
             listTypeArr.push(listType);
         }
@@ -11177,12 +11801,12 @@ _.FlowDialect = class extends _.IREEDialect {
         this.registerCustomDirective('ShapedOperandList', this.parseShapedOperandList.bind(this));
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (!typeName) {
             return null;
         }
-        let type = `!${dialectName}.${typeName}`;
+        let type = `!${dialect}.${typeName}`;
         if (typeName === 'channel') {
             return new _.Type(type);
         }
@@ -11314,8 +11938,27 @@ _.FlowDialect = class extends _.IREEDialect {
             }
         }
         const unresolvedOperands = parser.parseOperandList('paren');
-        parser.resolveOperands(unresolvedOperands, parser.parseOptionalColonTypeList(), result.operands);
-        if (parser.parseOptionalArrow()) {
+        // Handle functional type syntax: : (input_types) -> result_types
+        // parseType() sees '(' and parses as FunctionType, consuming the arrow
+        if (parser.parseOptionalColon()) {
+            if (parser.parseOptionalLParen()) {
+                // Functional type: (types) -> results
+                const inputTypes = parser.parseTypeListNoParens();
+                parser.parseRParen();
+                parser.resolveOperands(unresolvedOperands, inputTypes, result.operands);
+                parser.expect('->');
+                const resultTypes = parser.parseFunctionResultTypes();
+                result.addTypes(resultTypes);
+            } else {
+                // Non-functional: type, type, ... -> results
+                const types = parser.parseTypeListNoParens();
+                parser.resolveOperands(unresolvedOperands, types, result.operands);
+                if (parser.parseOptionalArrow()) {
+                    const resultTypes = parser.parseFunctionResultTypes();
+                    result.addTypes(resultTypes);
+                }
+            }
+        } else if (parser.parseOptionalArrow()) {
             const types = parser.parseFunctionResultTypes();
             result.addTypes(types);
         }
@@ -11345,14 +11988,16 @@ _.FlowDialect = class extends _.IREEDialect {
         return true;
     }
 
-    parseShapedFunctionType(parser, op /*, args */) {
-        // Example: (tensor<?x?xf32>{%dim0, %dim1}, tensor<4xf32>) -> tensor<?xf32>
+    parseShapedFunctionType(parser, op, unresolvedArguments /*, otherArgs */) {
+        // unresolvedArguments is ref($arguments) - array of unresolved operands with .name and .number
+        const operandTypes = [];
         if (parser.parseOptionalLParen()) {
             let index = 0;
             if (!parser.match(')')) {
                 do {
                     const type = parser.parseType();
                     if (type) {
+                        operandTypes.push(type);
                         const startIdx = Math.max(0, op.operands.length - (index + 1));
                         if (startIdx + index < op.operands.length && !op.operands[startIdx + index].type) {
                             op.operands[startIdx + index].type = type;
@@ -11377,7 +12022,7 @@ _.FlowDialect = class extends _.IREEDialect {
             if (!parser.match(')') && !parser.match('{') && !parser.match('loc') && !parser.match('=')) {
                 do {
                     if (parser.match('%')) {
-                        parser.parseOperand();
+                        const tiedResult = parser.parseOperand();
                         // Handle optional "as type" for tied results
                         if (parser.accept('id', 'as')) {
                             const type = parser.parseType();
@@ -11386,6 +12031,21 @@ _.FlowDialect = class extends _.IREEDialect {
                                     op.types[index] = type;
                                 } else {
                                     op.addTypes([type]);
+                                }
+                            }
+                        } else {
+                            // Look up type from tied operand using unresolvedArguments
+                            // unresolvedArguments contains UnresolvedOperand objects with .name and .number
+                            const operands = unresolvedArguments || [];
+                            const tiedOperandIndex = parser.findTiedOperand(tiedResult, operands);
+                            if (tiedOperandIndex >= 0 && tiedOperandIndex < operandTypes.length) {
+                                const type = operandTypes[tiedOperandIndex];
+                                if (type) {
+                                    if (index < op.types.length) {
+                                        op.types[index] = type;
+                                    } else {
+                                        op.addTypes([type]);
+                                    }
                                 }
                             }
                         }
@@ -11455,7 +12115,11 @@ _.FlowDialect = class extends _.IREEDialect {
         // For tensor.load, there's a -> result type
         // For tensor.store, the -> is followed by the output tensor type (not a result)
         if (parser.parseOptionalArrow() || parser.accept('id', 'to')) {
-            parser.parseType();
+            const resultType = parser.parseType();
+            // For load operations, the type after -> is the result type
+            if (result.op === 'flow.dispatch.tensor.load' && resultType) {
+                result.addTypes([resultType]);
+            }
         }
         return true;
     }
@@ -11535,7 +12199,6 @@ _.FlowDialect = class extends _.IREEDialect {
                 }
             }
         } while (parser.parseOptionalComma());
-        // Resolve all operands
         for (let i = 0; i < unresolvedValues.length; i++) {
             parser.resolveOperand(unresolvedValues[i], valueTypes[i], result.operands);
         }
@@ -11597,11 +12260,43 @@ _.StreamDialect = class extends _.IREEDialect {
         } while (parser.parseOptionalComma());
     }
 
-    parseShapedTypeList(parser /*, op, args */) {
+    parseShapedTypeList(parser, op, ...args) {
+        // Handle both 2-arg and 3-arg formats:
+        // 2-arg: custom<ShapedTypeList>(type($operands), $sizes)
+        // 3-arg: custom<ShapedTypeList>(type($operands), type($results), $sizes)
+        let operandTypes = null;
+        let resultTypes = null;
+        let sizeOperands = null;
+        if (args.length === 2) {
+            // 2-arg format: (types, sizes)
+            [operandTypes, sizeOperands] = args;
+        } else if (args.length >= 3) {
+            // 3-arg format: (operandTypes, resultTypes, sizes)
+            [operandTypes, resultTypes, sizeOperands] = args;
+        } else {
+            operandTypes = args[0] || null;
+        }
+        const indexType = new _.IndexType();
         do {
-            parser.parseType();
-            if (parser.match('{')) {
-                parser.skip('{');
+            const type = parser.parseType();
+            if (operandTypes) {
+                operandTypes.push(type);
+            }
+            if (resultTypes) {
+                resultTypes.push(type);
+            }
+            if (parser.parseOptionalLBrace()) {
+                do {
+                    if (parser.match('%')) {
+                        const sizeOperand = parser.parseOperand();
+                        if (sizeOperands) {
+                            sizeOperands.push(sizeOperand);
+                        }
+                        // Resolve the size operand with index type
+                        parser.resolveOperand(sizeOperand, indexType, op.operands);
+                    }
+                } while (parser.parseOptionalComma());
+                parser.parseRBrace();
             }
         } while (parser.parseOptionalComma());
     }
@@ -11804,39 +12499,66 @@ _.StreamDialect = class extends _.IREEDialect {
         }
     }
 
-    parseEncodedShapedFunctionType(parser /*, op, args */) {
-        const parseEncodedType = () => {
-            // Parse type or encoding type
-            parser.parseType();
+    parseEncodedShapedTypeList(parser, types) {
+        do {
+            const type0 = parser.parseType();
             parser.skip('{');
-            // Check for optional 'in' keyword (encoding in resource_type)
             if (parser.accept('id', 'in')) {
-                // Parse resource type or tied operand
-                if (parser.match('%')) {
-                    parser.parseOperand();
-                } else {
-                    parser.parseType();
-                }
+                const type1 = parser.parseType();
+                parser.skip('{');
+                types.push(type1);
+            } else {
+                types.push(type0);
+            }
+        } while (parser.parseOptionalComma());
+    }
+
+    parseEncodedShapedResultList(parser, operands, operandTypes, resultTypes) {
+        do {
+            let type0 = null;
+            if (!parser.match('%')) {
+                type0 = parser.parseType();
                 parser.skip('{');
             }
-        };
+            if (!parser.accept('id', 'in')) {
+                if (type0) {
+                    resultTypes.push(type0);
+                }
+                continue;
+            }
+            let resultType = null;
+            if (parser.match('%')) {
+                const tiedResult = parser.parseOperand();
+                const tiedOperandIndex = parser.findTiedOperand(tiedResult, operands);
+                if (parser.accept('id', 'as')) {
+                    resultType = parser.parseType();
+                } else if (tiedOperandIndex >= 0 && operandTypes[tiedOperandIndex]) {
+                    resultType = operandTypes[tiedOperandIndex];
+                }
+            } else {
+                resultType = parser.parseType();
+            }
+            parser.skip('{');
+            if (resultType) {
+                resultTypes.push(resultType);
+            }
+        } while (parser.parseOptionalComma());
+    }
+
+    parseEncodedShapedFunctionType(parser, op, operandsRef, operandTypes /* , ... */) {
         parser.parseLParen();
         if (!parser.match(')')) {
-            do {
-                parseEncodedType();
-            } while (parser.parseOptionalComma());
+            this.parseEncodedShapedTypeList(parser, operandTypes);
         }
         parser.parseRParen();
         parser.expect('->');
         if (parser.parseOptionalLParen()) {
             if (!parser.match(')')) {
-                do {
-                    parseEncodedType();
-                } while (parser.parseOptionalComma());
+                this.parseEncodedShapedResultList(parser, operandsRef, operandTypes, op.types);
             }
             parser.parseRParen();
         } else {
-            parseEncodedType();
+            this.parseEncodedShapedResultList(parser, operandsRef, operandTypes, op.types);
         }
     }
 
@@ -11853,7 +12575,8 @@ _.StreamDialect = class extends _.IREEDialect {
         }
     }
 
-    parsePackSliceRanges(parser, op /*, args */) {
+    parsePackSliceRanges(parser, op, lifetimeIntervalsName, dynamicSliceSizesOperands, packedOffsetsTypes) {
+        const indexType = new _.IndexType();
         while (parser.parseOptionalLSquare()) {
             parser.parseAttribute();
             parser.parseComma();
@@ -11861,7 +12584,8 @@ _.StreamDialect = class extends _.IREEDialect {
             parser.parseRSquare();
             parser.parseEqual();
             const unresolvedOperand = parser.parseOperand();
-            parser.resolveOperand(unresolvedOperand, null, op.operands);
+            parser.resolveOperand(unresolvedOperand, indexType, op.operands);
+            packedOffsetsTypes.push(indexType);
             if (!parser.parseOptionalComma()) {
                 break;
             }
@@ -12071,12 +12795,12 @@ _.StreamDialect = class extends _.IREEDialect {
         }
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (!typeName) {
             return null;
         }
-        let type = `!${dialectName}.${typeName}`;
+        let type = `!${dialect}.${typeName}`;
         const simpleTypes = ['binding', 'channel', 'timepoint', 'file'];
         if (simpleTypes.includes(typeName)) {
             return new _.Type(type);
@@ -12093,10 +12817,10 @@ _.StreamDialect = class extends _.IREEDialect {
             if (parser.accept('.')) {
                 const subtype = parser.parseOptionalKeyword();
                 if (subtype === 'fence') {
-                    return new _.Type(`!${dialectName}.test.fence`);
+                    return new _.Type(`!${dialect}.test.fence`);
                 }
                 // Handle unknown test.X subtypes generically
-                return new _.Type(`!${dialectName}.test.${subtype}`);
+                return new _.Type(`!${dialect}.test.${subtype}`);
             }
             // Just "test" without subtype - return as is
             return new _.Type(type);
@@ -12108,8 +12832,9 @@ _.StreamDialect = class extends _.IREEDialect {
         return new _.Type(type);
     }
 
-    parseDispatchOperands(parser, op /*, args */) {
-        // args would be: [$resource_operands, $resource_operand_offsets, $resource_operand_ends, $resource_operand_lengths]
+    parseDispatchOperands(parser, op, resourceOperands /* offsets, ends, lengths */) {
+        // args are: [$resource_operands, $resource_operand_offsets, $resource_operand_ends, $resource_operand_lengths]
+        // resourceOperands is passed by ref so ShapedFunctionType can use it for tied operand lookup
         parser.parseLParen();
 
         if (parser.match(')')) {
@@ -12121,6 +12846,10 @@ _.StreamDialect = class extends _.IREEDialect {
         do {
             const operand = parser.parseOperand();
             unresolvedOperands.push(operand);
+            // Store in resourceOperands array for ref($resource_operands) use
+            if (Array.isArray(resourceOperands)) {
+                resourceOperands.push(operand);
+            }
             // Slice notation: [offset to end for length]
             if (parser.parseOptionalLSquare()) {
                 unresolvedOperands.push(parser.parseOperand()); // offset
@@ -12316,7 +13045,6 @@ _.IREEVectorExtDialect = class extends _.Dialect {
                 const resultType = parser.parseType();
                 result.addTypes([resultType]);
             }
-            // Resolve all operands
             parser.resolveOperand(unresolvedSource, sourceType, result.operands);
             const indexType = new _.IndexType();
             for (const idx of unresolvedIndices) {
@@ -12340,10 +13068,10 @@ _.IREETensorExtDialect = class extends _.Dialect {
         super(operations, 'iree_tensor_ext');
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (typeName === 'dispatch.tensor') {
-            let type = `!${dialectName}.${typeName}`;
+            let type = `!${dialect}.${typeName}`;
             if (parser.match('<')) {
                 const content = parser.skip('<');
                 type += content;
@@ -12439,6 +13167,12 @@ _.LinalgDialect = class extends _.Dialect {
             parser.resolveOperands(unresolvedOperands, parser.parseOptionalColonTypeList(), result.operands);
             return true;
         }
+        if (result.op === 'linalg.pack') {
+            return this.parsePackOp(parser, result);
+        }
+        if (result.op === 'linalg.unpack') {
+            return this.parseUnpackOp(parser, result);
+        }
         if (result.op === 'linalg.transpose') {
             return this.parseDstStyleOp(parser, result, (parser, attributes) => {
                 parser.parseDenseI64ArrayAttr('permutation', attributes);
@@ -12527,7 +13261,8 @@ _.LinalgDialect = class extends _.Dialect {
             return super.parseOperation(parser, result);
         }
         if (parser.match('{') || parser.match('id', 'ins') || parser.match('id', 'outs')) {
-            if (!this.parseCommonStructuredOpParts(parser, result)) {
+            const parsed = this.parseCommonStructuredOpParts(parser, result);
+            if (!parsed) {
                 return false;
             }
             // Parse optional attr-dict (for generic ops: attrs = {...})
@@ -12562,7 +13297,8 @@ _.LinalgDialect = class extends _.Dialect {
 
     // "Common parsing used for both named structured ops created by ods-gen and by
     // manually defined C++ ops. Does not handle regions."
-    parseCommonStructuredOpParts(parser, result) {
+    // Returns { inputTypes, outputTypes } on success, null on failure.
+    parseCommonStructuredOpParts(parser, result, addOperandSegmentSizes = true) {
         // Parse optional properties <{...}>
         if (parser.parseOptionalLess()) {
             result.propertiesAttr = parser.parseAttribute();
@@ -12572,10 +13308,12 @@ _.LinalgDialect = class extends _.Dialect {
         if (parser.match('{')) {
             parser.parseAttributeDict(result.attributes);
         }
+        const inputTypes = [];
+        const outputTypes = [];
         // Parse ins(...) operands
         if (parser.accept('id', 'ins')) {
             if (!parser.parseOptionalLParen()) {
-                return false;
+                return null;
             }
             const unresolvedIns = [];
             while (parser.match('%')) {
@@ -12585,23 +13323,22 @@ _.LinalgDialect = class extends _.Dialect {
                 }
             }
             if (parser.parseOptionalColon()) {
-                const insTypes = [];
                 while (!parser.match(')')) {
-                    insTypes.push(parser.parseType());
+                    inputTypes.push(parser.parseType());
                     if (!parser.parseOptionalComma()) {
                         break;
                     }
                 }
-                parser.resolveOperands(unresolvedIns, insTypes, result.operands);
+                parser.resolveOperands(unresolvedIns, inputTypes, result.operands);
             }
             if (!parser.parseOptionalRParen()) {
-                return false;
+                return null;
             }
         }
         // Parse outs(...) operands
         if (parser.accept('id', 'outs')) {
             if (!parser.parseOptionalLParen()) {
-                return false;
+                return null;
             }
             const unresolvedOuts = [];
             while (parser.match('%')) {
@@ -12611,24 +13348,28 @@ _.LinalgDialect = class extends _.Dialect {
                 }
             }
             if (parser.parseOptionalColon()) {
-                const outsTypes = [];
                 while (!parser.match(')')) {
-                    outsTypes.push(parser.parseType());
+                    outputTypes.push(parser.parseType());
                     if (!parser.parseOptionalComma()) {
                         break;
                     }
                 }
-                parser.resolveOperands(unresolvedOuts, outsTypes, result.operands);
+                parser.resolveOperands(unresolvedOuts, outputTypes, result.operands);
             }
             if (!parser.parseOptionalRParen()) {
-                return false;
+                return null;
             }
         }
-        return true;
+        // Track segment sizes for reconstruction (like ref impl)
+        if (addOperandSegmentSizes) {
+            result.addAttribute('operandSegmentSizes', [inputTypes.length, outputTypes.length]);
+        }
+        return { inputTypes, outputTypes };
     }
 
     parseNamedStructuredOp(parser, result) {
-        if (!this.parseCommonStructuredOpParts(parser, result)) {
+        const parsed = this.parseCommonStructuredOpParts(parser, result);
+        if (!parsed) {
             return false;
         }
         // Parse optional trailing attribute dict
@@ -12652,12 +13393,14 @@ _.LinalgDialect = class extends _.Dialect {
     }
 
     parseDstStyleOp(parser, op, parseAttrsFn) {
-        if (!this.parseCommonStructuredOpParts(parser, op)) {
+        const parsed = this.parseCommonStructuredOpParts(parser, op, false);
+        if (!parsed) {
             return false;
         }
-        for (const operand of op.operands) {
-            if (operand && operand.type instanceof _.RankedTensorType) {
-                op.addTypes([operand.type]);
+        // Add result types for output tensors (like ref impl)
+        for (const outputType of parsed.outputTypes) {
+            if (outputType instanceof _.RankedTensorType) {
+                op.addTypes([outputType]);
             }
         }
         if (parseAttrsFn) {
@@ -12678,7 +13421,7 @@ _.LinalgDialect = class extends _.Dialect {
                 block.arguments.push({ value: null, type: elemType });
             }
         }
-        const payloadState = new _.OperationState(payloadOpName);
+        const payloadState = new _.OperationState(null,payloadOpName);
         if (op.operands.length > 0) {
             const lastOperand = op.operands[op.operands.length - 1];
             if (lastOperand && lastOperand.type) {
@@ -12690,7 +13433,7 @@ _.LinalgDialect = class extends _.Dialect {
             payloadState.attributes.set(name, value);
         }
         block.operations.push(_.Operation.create(payloadState));
-        const yieldState = new _.OperationState(this.getOperation('linalg.yield'));
+        const yieldState = new _.OperationState(null, this.getOperation('linalg.yield'));
         block.operations.push(_.Operation.create(yieldState));
         region.blocks = [block];
     }
@@ -12809,6 +13552,150 @@ _.LinalgDialect = class extends _.Dialect {
         }
         return true;
     }
+
+    parsePackOp(parser, result) {
+        const unresolvedSource = parser.parseOperand();
+        let unresolvedPadding = null;
+        let paddingType = null;
+        if (parser.accept('id', 'padding_value')) {
+            parser.parseLParen();
+            unresolvedPadding = parser.parseOperand();
+            parser.parseColon();
+            paddingType = parser.parseType();
+            parser.parseRParen();
+        }
+        if (parser.accept('id', 'outer_dims_perm')) {
+            parser.parseEqual();
+            const outerDimsPerm = [];
+            parser.parseLSquare();
+            while (!parser.match(']')) {
+                outerDimsPerm.push(parser.expect('int'));
+                if (!parser.parseOptionalComma()) {
+                    break;
+                }
+            }
+            parser.parseRSquare();
+            result.addAttribute('outer_dims_perm', outerDimsPerm.map((v) => BigInt(v)));
+        }
+        parser.expect('id', 'inner_dims_pos');
+        parser.parseEqual();
+        const innerDimsPos = [];
+        parser.parseLSquare();
+        while (!parser.match(']')) {
+            innerDimsPos.push(parser.expect('int'));
+            if (!parser.parseOptionalComma()) {
+                break;
+            }
+        }
+        parser.parseRSquare();
+        result.addAttribute('inner_dims_pos', innerDimsPos.map((v) => BigInt(v)));
+        parser.expect('id', 'inner_tiles');
+        parser.parseEqual();
+        const staticInnerTiles = [];
+        const dynamicTileOperands = [];
+        parser.parseLSquare();
+        while (!parser.match(']')) {
+            if (parser.match('%')) {
+                const operand = parser.parseOperand();
+                dynamicTileOperands.push(operand);
+                staticInnerTiles.push(-9223372036854775808n); // ShapedType::kDynamic
+            } else if (parser.match('int')) {
+                staticInnerTiles.push(BigInt(parser.expect('int')));
+            }
+            if (!parser.parseOptionalComma()) {
+                break;
+            }
+        }
+        parser.parseRSquare();
+        result.addAttribute('static_inner_tiles', staticInnerTiles);
+        parser.expect('id', 'into');
+        const unresolvedDest = parser.parseOperand();
+        if (parser.match('{')) {
+            parser.parseAttributeDict(result.attributes);
+        }
+        parser.parseColon();
+        const sourceType = parser.parseType();
+        parser.parseArrow();
+        const destType = parser.parseType();
+        parser.resolveOperand(unresolvedSource, sourceType, result.operands);
+        parser.resolveOperand(unresolvedDest, destType, result.operands);
+        if (unresolvedPadding) {
+            parser.resolveOperand(unresolvedPadding, paddingType, result.operands);
+        }
+        for (const dynOp of dynamicTileOperands) {
+            parser.resolveOperand(dynOp, null, result.operands);
+        }
+        if (!sourceType.toString().startsWith('memref')) {
+            result.addTypes([destType]);
+        }
+        return true;
+    }
+
+    parseUnpackOp(parser, result) {
+        const unresolvedSource = parser.parseOperand();
+        if (parser.accept('id', 'outer_dims_perm')) {
+            parser.parseEqual();
+            const outerDimsPerm = [];
+            parser.parseLSquare();
+            while (!parser.match(']')) {
+                outerDimsPerm.push(parser.expect('int'));
+                if (!parser.parseOptionalComma()) {
+                    break;
+                }
+            }
+            parser.parseRSquare();
+            result.addAttribute('outer_dims_perm', outerDimsPerm.map((v) => BigInt(v)));
+        }
+        parser.expect('id', 'inner_dims_pos');
+        parser.parseEqual();
+        const innerDimsPos = [];
+        parser.parseLSquare();
+        while (!parser.match(']')) {
+            innerDimsPos.push(parser.expect('int'));
+            if (!parser.parseOptionalComma()) {
+                break;
+            }
+        }
+        parser.parseRSquare();
+        result.addAttribute('inner_dims_pos', innerDimsPos.map((v) => BigInt(v)));
+        parser.expect('id', 'inner_tiles');
+        parser.parseEqual();
+        const staticInnerTiles = [];
+        const dynamicTileOperands = [];
+        parser.parseLSquare();
+        while (!parser.match(']')) {
+            if (parser.match('%')) {
+                const operand = parser.parseOperand();
+                dynamicTileOperands.push(operand);
+                staticInnerTiles.push(-9223372036854775808n); // ShapedType::kDynamic
+            } else if (parser.match('int')) {
+                staticInnerTiles.push(BigInt(parser.expect('int')));
+            }
+            if (!parser.parseOptionalComma()) {
+                break;
+            }
+        }
+        parser.parseRSquare();
+        result.addAttribute('static_inner_tiles', staticInnerTiles);
+        parser.expect('id', 'into');
+        const unresolvedDest = parser.parseOperand();
+        if (parser.match('{')) {
+            parser.parseAttributeDict(result.attributes);
+        }
+        parser.parseColon();
+        const sourceType = parser.parseType();
+        parser.parseArrow();
+        const destType = parser.parseType();
+        parser.resolveOperand(unresolvedSource, sourceType, result.operands);
+        parser.resolveOperand(unresolvedDest, destType, result.operands);
+        for (const dynOp of dynamicTileOperands) {
+            parser.resolveOperand(dynOp, null, result.operands);
+        }
+        if (!sourceType.toString().startsWith('memref')) {
+            result.addTypes([destType]);
+        }
+        return true;
+    }
 };
 
 _.ONNXDialect = class extends _.Dialect {
@@ -12830,9 +13717,9 @@ _.ONNXDialect = class extends _.Dialect {
             // Note: dense<...> : type has the type consumed by parseAttribute
             const types = parser.parseOptionalColonTypeList();
             if (types.length > 0) {
-                result.addTypes([types[0].toString()]);
+                result.addTypes([types[0]]);
             } else if (value && value.type) {
-                result.addTypes([value.type.toString()]);
+                result.addTypes([value.type]);
             }
             return true;
         }
@@ -12848,7 +13735,7 @@ _.ONNXDialect = class extends _.Dialect {
             parser.parseRParen();
             parser.expect('->');
             const outputType = parser.parseType();
-            result.addTypes([outputType.toString()]);
+            result.addTypes([outputType]);
             return true;
         }
         return super.parseOperation(parser, result);
@@ -12864,8 +13751,11 @@ _.KrnlDialect = class extends _.Dialect {
     parseOperation(parser, result) {
         if (result.op === 'krnl.define_loops') {
             if (parser.match('int')) {
-                const count = parser.expect('int');
+                const count = parseInt(parser.expect('int'), 10);
                 result.addAttribute('num_loops', count);
+                const loopType = new _.Type('!krnl.loop');
+                const types = Array(count).fill(loopType);
+                result.addTypes(types);
             }
             return true;
         }
@@ -12899,10 +13789,10 @@ _.KrnlDialect = class extends _.Dialect {
             if (parser.parseOptionalColon()) {
                 type = parser.parseType();
             }
-            // Resolve operands
             for (const unresolved of unresolvedOperands) {
                 parser.resolveOperand(unresolved, type, result.operands);
             }
+            result.addTypes([new _.IndexType()]);
             return true;
         }
         if (result.op === 'krnl.prefetch') {
@@ -12936,7 +13826,6 @@ _.KrnlDialect = class extends _.Dialect {
             if (parser.parseOptionalColon()) {
                 type = parser.parseType();
             }
-            // Resolve operands
             for (const unresolved of unresolvedOperands) {
                 parser.resolveOperand(unresolved, type, result.operands);
             }
@@ -13030,8 +13919,13 @@ _.MhloDialect = class extends _.HLODialect {
                 if (parser.match('{')) {
                     parser.parseAttributeDict(result.attributes);
                 }
-                parser.resolveOperands(result.operands, parser.parseOptionalColonTypeList());
-                result.addTypes(parser.parseOptionalArrowTypeList());
+                if (parser.parseOptionalColon()) {
+                    parser.parseLParen();
+                    parser.parseRParen();
+                    parser.expect('->');
+                    const type = parser.parseType();
+                    result.addTypes([type]);
+                }
             } else {
                 if (parser.match('{')) {
                     parser.parseAttributeDict(result.attributes);
@@ -13039,8 +13933,13 @@ _.MhloDialect = class extends _.HLODialect {
                 const value = parser.parseAttribute();
                 if (value) {
                     result.addAttribute('value', value);
+                    if (value.type && result.types.length === 0) {
+                        result.addTypes([value.type]);
+                    }
                 }
-                result.addTypes(parser.parseOptionalColonTypeList());
+                if (result.types.length === 0) {
+                    result.addTypes(parser.parseOptionalColonTypeList());
+                }
             }
             return true;
         }
@@ -13081,7 +13980,8 @@ _.MhloDialect = class extends _.HLODialect {
             }
         }
         if (result.op === 'mhlo.reduce') {
-            return this.parseReduceOp(parser, result);
+            // mhlo uses raw array for dimensions (like b.getI64TensorAttr in ref impl)
+            return super.parseReduceOp(parser, result, (dims) => dims, 'mhlo.return');
         }
         if (result.op === 'mhlo.while') {
             // mhlo.while always uses parenthesized form with named arguments
@@ -13097,22 +13997,18 @@ _.MhloDialect = class extends _.HLODialect {
                 parser.parseOptionalComma();
             }
             parser.parseRParen();
-            // Parse types
+            // Parse types - same types used for both operands and results (ref: AssemblyFormat.cpp:685-690)
             const types = [];
             if (parser.parseOptionalColon()) {
-                while (!parser.match('id', 'cond') && !parser.match('id', 'attributes') && types.length < unresolvedOperands.length * 2) {
+                while (!parser.match('id', 'cond') && !parser.match('id', 'attributes')) {
                     types.push(parser.parseType());
                     if (!parser.parseOptionalComma()) {
                         break;
                     }
                 }
             }
-            // Resolve operands with their types
-            parser.resolveOperands(unresolvedOperands, types.slice(0, unresolvedOperands.length), result.operands);
-            // Add result types (types are operand types then result types)
-            for (let i = unresolvedOperands.length; i < types.length; i++) {
-                result.addTypes([types[i]]);
-            }
+            parser.resolveOperands(unresolvedOperands, types, result.operands);
+            result.addTypes(types);
             if (parser.accept('id', 'attributes')) {
                 if (parser.match('{')) {
                     parser.parseAttributeDict(result.attributes);
@@ -13131,155 +14027,6 @@ _.MhloDialect = class extends _.HLODialect {
             return true;
         }
         return super.parseOperation(parser, result);
-    }
-
-    parseReduceOp(parser, result) {
-        const unresolvedOperands = [];
-        const unresolvedInitOperands = [];
-        while (true) {
-            if (!parser.parseOptionalLParen()) {
-                break;
-            }
-            const operand = parser.parseOperand();
-            parser.expect('id', 'init');
-            parser.parseColon();
-            const initOperand = parser.parseOperand();
-            parser.parseRParen();
-            unresolvedOperands.push(operand);
-            unresolvedInitOperands.push(initOperand);
-            parser.parseOptionalComma();
-        }
-        const allUnresolved = unresolvedOperands.concat(unresolvedInitOperands);
-        if (parser.accept('id', 'applies')) {
-            const innerOpName = parser.parseCustomOperationName();
-            parser.expect('id', 'across');
-            parser.expect('id', 'dimensions');
-            parser.parseEqual();
-            parser.parseLSquare();
-            const dimensions = [];
-            while (!parser.match(']')) {
-                if (parser.match('int')) {
-                    dimensions.push(parser.expect('int'));
-                } else {
-                    throw new mlir.Error(`Expected integer dimension in reduce operation ${parser.location()}`);
-                }
-                if (!parser.parseOptionalComma() && !parser.match(']')) {
-                    throw new mlir.Error(`Expected ',' or ']' in dimensions list ${parser.location()}`);
-                }
-            }
-            parser.parseRSquare();
-            result.addAttribute('dimensions', dimensions);
-            parser.parseOptionalAttrDict(result.attributes);
-            // Parse function type: (input types) -> result types
-            if (parser.parseOptionalColon()) {
-                const type = parser.parseType();
-                if (type instanceof _.FunctionType) {
-                    parser.resolveOperands(allUnresolved, type.inputs, result.operands);
-                    result.addTypes(type.results);
-                } else {
-                    // Single type or type list for operands
-                    if (Array.isArray(type)) {
-                        parser.resolveOperands(allUnresolved, type, result.operands);
-                    } else {
-                        // Single type applied to all operands
-                        parser.resolveOperands(allUnresolved, allUnresolved.map(() => type), result.operands);
-                    }
-                    // Check for arrow followed by result types
-                    if (parser.parseOptionalArrow()) {
-                        const resultTypes = parser.parseFunctionResultTypes();
-                        result.addTypes(resultTypes);
-                    }
-                }
-            } else {
-                // No types - resolve with null types
-                parser.resolveOperands(allUnresolved, allUnresolved.map(() => null), result.operands);
-            }
-
-            // Create a region with the inner operation
-            const region = { blocks: [] };
-            const block = { operations: [], arguments: [] };
-            // Get element type from first input
-            let elementType = null;
-            if (result.operands.length > 0 && result.operands[0].type) {
-                const tensorMatch = result.operands[0].type.toString().match(/tensor<.*?x([^>]+)>/);
-                if (tensorMatch) {
-                    [, elementType] = tensorMatch;
-                } else {
-                    const scalarMatch = result.operands[0].type.toString().match(/tensor<([^>]+)>/);
-                    if (scalarMatch) {
-                        [, elementType] = scalarMatch;
-                    }
-                }
-            }
-            const tensorType = elementType ? `tensor<${elementType}>` : null;
-            block.arguments.push({ value: '%lhs', type: tensorType });
-            block.arguments.push({ value: '%rhs', type: tensorType });
-            const innerOp = new _.OperationState(innerOpName);
-            innerOp.operands.push(new _.Value('%lhs', tensorType));
-            innerOp.operands.push(new _.Value('%rhs', tensorType));
-            innerOp.addTypes([tensorType]);
-            block.operations.push(_.Operation.create(innerOp));
-            const returnOp = new _.OperationState(this.getOperation('mhlo.return'));
-            returnOp.operands.push(new _.Value('%0', tensorType));
-            block.operations.push(_.Operation.create(returnOp));
-            region.blocks.push(block);
-            result.regions.push(region);
-            return true;
-        }
-
-        // Non-compact syntax: parse "across dimensions = [...] : type reducer"
-        parser.expect('id', 'across');
-        parser.expect('id', 'dimensions');
-        parser.parseEqual();
-        parser.parseLSquare();
-        const dimensions = [];
-        while (!parser.match(']')) {
-            if (parser.match('int')) {
-                dimensions.push(parser.expect('int'));
-            } else {
-                throw new mlir.Error(`Expected integer dimension in reduce operation ${parser.location()}`);
-            }
-            if (!parser.parseOptionalComma() && !parser.match(']')) {
-                throw new mlir.Error(`Expected ',' or ']' in dimensions list ${parser.location()}`);
-            }
-        }
-        parser.parseRSquare();
-        result.addAttribute('dimensions', dimensions);
-
-        parser.parseOptionalAttrDict(result.attributes);
-
-        if (parser.parseOptionalColon()) {
-            const fnType = parser.parseFunctionType();
-            parser.resolveOperands(allUnresolved, fnType.inputs, result.operands);
-            result.addTypes(fnType.results);
-        } else {
-            // No types - resolve with null types
-            parser.resolveOperands(allUnresolved, allUnresolved.map(() => null), result.operands);
-        }
-        parser.expect('id', 'reducer');
-        const reducerArgs = [];
-        while (parser.parseOptionalLParen()) {
-            const arg1 = parser.parseOperand();
-            parser.parseColon();
-            arg1.type = parser.parseType();
-            parser.parseComma();
-            const arg2 = parser.parseOperand();
-            parser.parseColon();
-            arg2.type = parser.parseType();
-            parser.parseRParen();
-            reducerArgs.push(arg1, arg2);
-        }
-        const region = {};
-        region.blocks = [];
-        const block = { operations: [], arguments: reducerArgs };
-        parser.parseLBrace();
-        while (!parser.parseOptionalRBrace()) {
-            const innerOp = parser.parseOperation();
-            block.operations.push(innerOp);
-        }
-        region.blocks.push(block);
-        result.regions.push(region);
-        return true;
     }
 
     parseOneResultSameOperandTypeOp(parser, result) {
@@ -13382,10 +14129,10 @@ _.QuantDialect = class extends _.Dialect {
         super(operations, 'quant');
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (typeName === 'uniform' || typeName === 'calibrated' || typeName === 'any') {
-            let type = `!${dialectName}.${typeName}`;
+            let type = `!${dialect}.${typeName}`;
             if (parser.match('<')) {
                 const content = parser.skip('<');
                 type += content;
@@ -13402,18 +14149,19 @@ _.TosaDialect = class extends _.Dialect {
         super(operations, 'tosa');
         this._customOps = new Set([
             'tosa.apply_scale', 'tosa.argmax', 'tosa.cast_from_block_scaled',
-            'tosa.cast_to_block_scaled', 'tosa.clamp', 'tosa.max_pool2d',
-            'tosa.maximum', 'tosa.minimum', 'tosa.reduce_max', 'tosa.reduce_min',
-            'tosa.rescale', 'tosa.resize', 'tosa.matmul_t_block_scaled'
+            'tosa.cast_to_block_scaled', 'tosa.clamp', 'tosa.conv2d_block_scaled',
+            'tosa.matmul_t_block_scaled', 'tosa.max_pool2d', 'tosa.maximum',
+            'tosa.minimum', 'tosa.reduce_max', 'tosa.reduce_min', 'tosa.rescale',
+            'tosa.resize'
         ]);
         this._regionOps = new Set(['tosa.cond_if', 'tosa.while_loop']);
         this.registerCustomDirective('VariableOpTypeOrInitialValue', this.parseVariableOpTypeOrInitialValue.bind(this));
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (typeName === 'shape') {
-            let type = `!${dialectName}.${typeName}`;
+            let type = `!${dialect}.${typeName}`;
             if (parser.match('<')) {
                 const content = parser.skip('<');
                 type += content;
@@ -13421,27 +14169,13 @@ _.TosaDialect = class extends _.Dialect {
             return new _.Type(type);
         }
         if (typeName === 'mxint8') {
-            return new _.Type(`!${dialectName}.mxint8`);
+            return new _.Type(`!${dialect}.mxint8`);
         }
         return null;
     }
 
     parseOperation(parser, result) {
         const opInfo = result.name.getRegisteredInfo();
-        /*
-        if (result.op === 'tosa.variable' && !opInfo.metadata.assemblyFormat) {
-            parser.parseSymbolName('sym_name', result.attributes);
-            if (parser.parseOptionalEqual()) {
-                const initialValue = parser.parseAttribute();
-                result.addAttribute('initial_value', initialValue);
-            }
-            if (parser.parseOptionalColon()) {
-                const type = parser.parseType();
-                result.addAttribute('type', type);
-            }
-            return true;
-        }
-        */
         if (this._regionOps.has(result.op)) {
             let hasBlockArgs = false;
             const unresolvedCond = [];
@@ -13465,24 +14199,32 @@ _.TosaDialect = class extends _.Dialect {
                 parser.parseRParen();
             }
             if (parser.parseOptionalColon()) {
-                const condType = parser.parseType();
-                // Resolve condition operand
-                if (unresolvedCond.length > 0) {
-                    parser.resolveOperands(unresolvedCond, [condType], result.operands);
-                }
-                // If block args present, parse function type for inputs/outputs
-                if (hasBlockArgs && parser.match('(')) {
+                // For tosa.while_loop: no condition operand, has block args, function type after colon
+                if (unresolvedCond.length === 0 && hasBlockArgs) {
                     const functionType = parser.parseFunctionType();
                     if (functionType) {
                         parser.resolveOperands(unresolvedInputs, functionType.inputs, result.operands);
                         result.addTypes(functionType.results);
                     }
-                } else if (parser.parseOptionalArrow()) {
-                    const resultTypes = parser.parseFunctionResultTypes();
-                    result.addTypes(resultTypes);
+                } else {
+                    const condType = parser.parseType();
+                    // Resolve condition operand
+                    if (unresolvedCond.length > 0) {
+                        parser.resolveOperands(unresolvedCond, [condType], result.operands);
+                    }
+                    // If block args present, parse function type for inputs/outputs
+                    if (hasBlockArgs && parser.match('(')) {
+                        const functionType = parser.parseFunctionType();
+                        if (functionType) {
+                            parser.resolveOperands(unresolvedInputs, functionType.inputs, result.operands);
+                            result.addTypes(functionType.results);
+                        }
+                    } else if (parser.parseOptionalArrow()) {
+                        const resultTypes = parser.parseFunctionResultTypes();
+                        result.addTypes(resultTypes);
+                    }
                 }
             } else {
-                // No type info - still need to resolve operands
                 for (const cond of unresolvedCond) {
                     parser.resolveOperand(cond, null, result.operands);
                 }
@@ -13513,10 +14255,10 @@ _.TosaDialect = class extends _.Dialect {
                 for (const [name, value] of tempAttrs) {
                     // If this is an input (like input_zp, output_zp), add as operand
                     if (inputNames.has(name) && value && typeof value === 'string' && value.startsWith('%')) {
-                        const unresolvedOperand = new _.UnresolvedOperand(value, 0, null);
+                        const unresolvedOperand = new _.UnresolvedOperand(null,value, 0);
                         unresolvedOperands.push(unresolvedOperand);
                     } else if (inputNames.has(name) && value && value.value && typeof value.value === 'string' && value.value.startsWith('%')) {
-                        const unresolvedOperand = new _.UnresolvedOperand(value.value, 0, null);
+                        const unresolvedOperand = new _.UnresolvedOperand(null, value.value, 0);
                         unresolvedOperands.push(unresolvedOperand);
                     } else {
                         result.attributes.set(name, value);
@@ -13746,7 +14488,32 @@ _.ShardDialect = class extends _.Dialect {
     }
 };
 
-_.SPIRVDialect = class extends _.Dialect {
+_.spirv = {};
+
+_.spirv.PointerType = class extends _.Type {
+
+    constructor(pointeeType, storageClass) {
+        super(null);
+        this.pointeeType = pointeeType;
+        this.storageClass = storageClass;
+    }
+
+    static parse(parser) {
+        parser.expect('<');
+        const pointeeType = parser.parseType();
+        parser.expect(',');
+        const storageClass = parser.parseOptionalKeyword() || parser.expect('id');
+        parser.expect('>');
+        return new _.spirv.PointerType(pointeeType, storageClass);
+    }
+
+    toString() {
+        const pointeeStr = this.pointeeType?.toString ? this.pointeeType.toString() : this.pointeeType;
+        return `!spirv.ptr<${pointeeStr}, ${this.storageClass}>`;
+    }
+};
+
+_.spirv.SPIRVDialect = class extends _.Dialect {
 
     constructor(operations) {
         super(operations, 'spirv');
@@ -13759,6 +14526,7 @@ _.SPIRVDialect = class extends _.Dialect {
         this.registerCustomAttribute('SPIRV_GroupOperationAttr', this.parseEnumFlagsAngleBracketPipe.bind(this));
         this.registerCustomAttribute('SPIRV_KHR_CooperativeMatrixLayoutAttr', this.parseEnumFlagsAngleBracketPipe.bind(this));
         this.registerCustomAttribute('SPIRV_KHR_CooperativeMatrixOperandsAttr', this.parseEnumFlagsAngleBracketPipe.bind(this));
+        this.registerCustomAttribute('SPIRV_TosaExtNaNPropagationModeAttr', this.parseEnumFlagsAngleBracketPipe.bind(this));
     }
 
     parseSwitchOpCases(parser, result) {
@@ -13845,30 +14613,87 @@ _.SPIRVDialect = class extends _.Dialect {
         }
     }
 
-    parseType(parser, dialectName) {
-        let typeName = parser.parseOptionalKeyword();
-        if (!typeName) {
-            return null;
-        }
-        // Handle sub-dialect types like arm.tensor, KHR.CooperativeMatrix, etc.
-        while (parser.accept('.')) {
-            const subType = parser.parseOptionalKeyword();
-            if (subType) {
-                typeName += `.${subType}`;
-            } else {
-                break;
+    parseType(parser, dialect) {
+        let mnemonic = parser.parseOptionalKeyword();
+        if (mnemonic) {
+            if (mnemonic === 'ptr' && parser.match('<')) {
+                return _.spirv.PointerType.parse(parser);
             }
+            // Handle sub-dialect types like arm.tensor, KHR.CooperativeMatrix, etc.
+            while (parser.accept('.')) {
+                const subType = parser.parseOptionalKeyword();
+                if (subType) {
+                    mnemonic += `.${subType}`;
+                } else {
+                    break;
+                }
+            }
+            let type = `!${dialect}.${mnemonic}`;
+            if (parser.match('<')) {
+                const content = parser.skip('<');
+                type += content;
+            }
+            return new _.Type(type);
         }
-        // Build the full type string
-        let type = `!${dialectName}.${typeName}`;
-        if (parser.match('<')) {
-            const content = parser.skip('<');
-            type += content;
-        }
-        return new _.Type(type);
+        return null;
     }
 
     parseOperation(parser, result) {
+        // spv.Constant value : type
+        if (result.op === 'spirv.Constant' || result.op === 'spv.Constant') {
+            const value = parser.parseAttribute();
+            result.addAttribute('value', value);
+            if (parser.parseOptionalColon()) {
+                const type = parser.parseType();
+                result.addTypes([type]);
+            } else if (value && value.type) {
+                result.addTypes([value.type]);
+            }
+            return true;
+        }
+        // SPIR-V comparison operations: result is i1 (or vector<Nxi1> for vector operands)
+        const spirvCompareOps = new Set([
+            'spirv.SLessThan', 'spv.SLessThan',
+            'spirv.SLessThanEqual', 'spv.SLessThanEqual',
+            'spirv.SGreaterThan', 'spv.SGreaterThan',
+            'spirv.SGreaterThanEqual', 'spv.SGreaterThanEqual',
+            'spirv.ULessThan', 'spv.ULessThan',
+            'spirv.ULessThanEqual', 'spv.ULessThanEqual',
+            'spirv.UGreaterThan', 'spv.UGreaterThan',
+            'spirv.UGreaterThanEqual', 'spv.UGreaterThanEqual',
+            'spirv.IEqual', 'spv.IEqual',
+            'spirv.INotEqual', 'spv.INotEqual',
+            'spirv.FOrdEqual', 'spv.FOrdEqual',
+            'spirv.FOrdNotEqual', 'spv.FOrdNotEqual',
+            'spirv.FOrdLessThan', 'spv.FOrdLessThan',
+            'spirv.FOrdLessThanEqual', 'spv.FOrdLessThanEqual',
+            'spirv.FOrdGreaterThan', 'spv.FOrdGreaterThan',
+            'spirv.FOrdGreaterThanEqual', 'spv.FOrdGreaterThanEqual',
+            'spirv.FUnordEqual', 'spv.FUnordEqual',
+            'spirv.FUnordNotEqual', 'spv.FUnordNotEqual',
+            'spirv.FUnordLessThan', 'spv.FUnordLessThan',
+            'spirv.FUnordLessThanEqual', 'spv.FUnordLessThanEqual',
+            'spirv.FUnordGreaterThan', 'spv.FUnordGreaterThan',
+            'spirv.FUnordGreaterThanEqual', 'spv.FUnordGreaterThanEqual'
+        ]);
+        if (spirvCompareOps.has(result.op)) {
+            const unresolvedOperands = parser.parseOperandList();
+            if (parser.parseOptionalColon()) {
+                const operandType = parser.parseType();
+                parser.resolveOperands(unresolvedOperands, [operandType, operandType], result.operands);
+                // Result type is i1 for scalar, vector<Nxi1> for vector
+                if (operandType instanceof _.VectorType) {
+                    result.addTypes([new _.VectorType(operandType.shape, new _.IntegerType('i1'), operandType.scalableDims)]);
+                } else {
+                    result.addTypes([new _.IntegerType('i1')]);
+                }
+            } else {
+                parser.resolveOperands(unresolvedOperands, [null, null], result.operands);
+                result.addTypes([new _.IntegerType('i1')]);
+            }
+            parser.parseOptionalAttrDict(result.attributes);
+            return true;
+        }
         // Operations with '->' in their assembly format should use assembly format parsing
         const arrowFormatOps = new Set([
             'spirv.GL.Distance', 'spirv.GL.FMix', 'spirv.GL.FrexpStruct', 'spirv.GL.Ldexp',
@@ -14024,6 +14849,7 @@ _.SPIRVDialect = class extends _.Dialect {
             return true;
         }
         // Handle AccessChain with old syntax (no -> for result type)
+        // Uses compatibility flag because assemblyFormat includes `->` which is not present in old files
         if (result.op === 'spirv.AccessChain' || result.op === 'spv.AccessChain') {
             result.compatibility = true;
             const unresolvedOperands = [];
@@ -14039,21 +14865,23 @@ _.SPIRVDialect = class extends _.Dialect {
             }
             parser.parseOptionalAttrDict(result.attributes);
             if (parser.parseOptionalColon()) {
-                // Parse base pointer type
-                const types = [parser.parseType()];
-                // Parse index types
+                const basePtrType = parser.parseType();
+                const types = [basePtrType];
                 while (parser.parseOptionalComma()) {
                     types.push(parser.parseType());
                 }
-                // Resolve operands with their types
                 parser.resolveOperands(unresolvedOperands, types, result.operands);
                 // Check for optional -> result_type (newer syntax)
                 if (parser.parseOptionalArrow()) {
                     const resultType = parser.parseType();
-                    result.types.push(resultType);
+                    result.addTypes([resultType]);
+                } else {
+                    // Old syntax without explicit result type - use base pointer type as fallback
+                    // (In SPIR-V, AccessChain result is a pointer to a sub-element, but
+                    // for visualization purposes the base ptr type is sufficient)
+                    result.addTypes([basePtrType]);
                 }
             } else {
-                // No types - resolve with null types
                 for (const unresolvedOp of unresolvedOperands) {
                     parser.resolveOperand(unresolvedOp, null, result.operands);
                 }
@@ -14192,7 +15020,7 @@ _.SPIRVDialect = class extends _.Dialect {
                 if (parser.parseOptionalColon()) {
                     let idx = 0;
                     while (!parser.match(')') && idx < trueSucc.arguments.length) {
-                        trueSucc.arguments[idx].type = parser.parseType().toString();
+                        trueSucc.arguments[idx].type = parser.parseType();
                         idx++;
                         parser.parseOptionalComma();
                     }
@@ -14217,7 +15045,7 @@ _.SPIRVDialect = class extends _.Dialect {
                 if (parser.parseOptionalColon()) {
                     let idx = 0;
                     while (!parser.match(')') && idx < falseSucc.arguments.length) {
-                        falseSucc.arguments[idx].type = parser.parseType().toString();
+                        falseSucc.arguments[idx].type = parser.parseType();
                         idx++;
                         parser.parseOptionalComma();
                     }
@@ -14485,7 +15313,7 @@ _.SPIRVDialect = class extends _.Dialect {
             let valueType = null;
             if (parser.parseOptionalColon()) {
                 valueType = parser.parseType();
-                ptrType = `!spirv.ptr<${valueType}, ${storageClass}>`;
+                ptrType = new _.Type(`!spirv.ptr<${valueType}, ${storageClass}>`);
             }
             parser.resolveOperand(ptrUnresolved, ptrType, result.operands);
             parser.resolveOperand(valueUnresolved, valueType, result.operands);
@@ -14539,8 +15367,8 @@ _.SPIRVDialect = class extends _.Dialect {
             let sourceType = null;
             if (parser.parseOptionalColon()) {
                 const elementType = parser.parseType();
-                targetType = `!spirv.ptr<${elementType}, ${targetStorageClass}>`;
-                sourceType = `!spirv.ptr<${elementType}, ${sourceStorageClass}>`;
+                targetType = new _.spirv.PointerType(elementType, targetStorageClass);
+                sourceType = new _.spirv.PointerType(elementType, sourceStorageClass);
             }
             parser.resolveOperand(targetUnresolved, targetType, result.operands);
             parser.resolveOperand(sourceUnresolved, sourceType, result.operands);
@@ -14556,17 +15384,7 @@ _.WasmSSADialect = class extends _.Dialect {
         super(operations, 'wasmssa');
         this.registerCustomType('WasmSSA_LocalRef', this.parseLocalRefType.bind(this));
         this.registerCustomDirective('ElseRegion', this.parseElseRegion.bind(this));
-    }
-
-    parseType(parser) {
-        if (parser.match('id', 'local')) {
-            parser.expect('id', 'local');
-            parser.expect('id', 'ref');
-            parser.expect('id', 'to');
-            const elementType = parser.parseType();
-            return new _.Type(`!wasmssa<local ref to ${elementType}>`);
-        }
-        return null;
+        this.registerCustomAttribute('WasmSSA_ValTypeAttr', this.parseValTypeAttr.bind(this));
     }
 
     parseOperation(parser, result) {
@@ -14611,24 +15429,60 @@ _.WasmSSADialect = class extends _.Dialect {
         return super.parseOperation(parser, result);
     }
 
-    // Parse WasmSSA LocalRef type in bare format: `ref to <elementType>`
-    // This is used for parseCustomTypeWithFallback when the type doesn't start with `!`
-    // Example: `ref to i32` in `wasmssa.local_get %arg0 : ref to i32`
+    parseType(parser) {
+        if (parser.match('id', 'local')) {
+            parser.expect('id', 'local');
+            parser.expect('id', 'ref');
+            parser.expect('id', 'to');
+            const elementType = parser.parseType();
+            return new _.Type(`!wasmssa<local ref to ${elementType}>`);
+        }
+        return null;
+    }
+
     parseLocalRefType(parser) {
-        // Parse `ref to <type>` - the bare form used in assembly format
         parser.expect('id', 'ref');
         parser.expect('id', 'to');
         const elementType = parser.parseType();
         return new _.Type(`ref to ${elementType}`);
     }
 
-    // Parse ElseRegion directive: `else { ... }` or empty
     parseElseRegion(parser, result) {
-        // The else region is optional
         if (parser.accept('id', 'else')) {
             const region = result.addRegion();
             parser.parseRegion(region);
         }
+    }
+
+    inferResultTypes(op, vars) {
+        if (op.op === 'wasmssa.local') {
+            const typeAttr = op.attributes.get('type');
+            if (typeAttr) {
+                const elementType = typeAttr.type ? typeAttr.type : typeAttr;
+                op.addTypes([new _.Type(`!wasmssa<local ref to ${elementType}>`)]);
+                return;
+            }
+        }
+        if (op.op === 'wasmssa.local_get') {
+            const localVarEntry = vars.get('localVar');
+            if (localVarEntry && localVarEntry.types && localVarEntry.types.length > 0) {
+                const localRefType = localVarEntry.types[0];
+                if (localRefType) {
+                    const typeStr = localRefType.toString();
+                    const match = typeStr.match(/ref\s+to\s+(.+)/);
+                    if (match) {
+                        op.addTypes([new _.Type(match[1])]);
+                        return;
+                    }
+                }
+            }
+        }
+        super.inferResultTypes(op, vars);
+    }
+
+    parseValTypeAttr(parser) {
+        const type = parser.parseType();
+        return new _.TypeAttrOf(type);
     }
 };
 
@@ -14722,7 +15576,74 @@ _.CFDialect = class extends _.Dialect {
     }
 };
 
-_.PDLDialect = class extends _.Dialect {
+_.pdl = {};
+
+_.pdl.ValueType = class extends _.Type {
+
+    constructor() {
+        super(null);
+    }
+
+    toString() {
+        return '!pdl.value';
+    }
+};
+
+_.pdl.TypeType = class extends _.Type {
+
+    constructor() {
+        super(null);
+    }
+
+    toString() {
+        return '!pdl.type';
+    }
+};
+
+_.pdl.AttributeType = class extends _.Type {
+
+    constructor() {
+        super(null);
+    }
+
+    toString() {
+        return '!pdl.attribute';
+    }
+};
+
+_.pdl.OperationType = class extends _.Type {
+
+    constructor() {
+        super(null);
+    }
+
+    toString() {
+        return '!pdl.operation';
+    }
+};
+
+_.pdl.RangeType = class extends _.Type {
+
+    constructor(elementType) {
+        super(null);
+        this.elementType = elementType;
+    }
+
+    static getElementTypeOrSelf(type) {
+        if (type instanceof _.pdl.RangeType) {
+            return type.elementType;
+        }
+        return type;
+    }
+
+    toString() {
+        const elementStr = this.elementType?.toString() || '';
+        const match = elementStr.match(/^!pdl\.(.+)$/);
+        return `!pdl.range<${match ? match[1] : elementStr}>`;
+    }
+};
+
+_.pdl.PDLDialect = class extends _.Dialect {
 
     constructor(operations) {
         super(operations, 'pdl');
@@ -14760,7 +15681,6 @@ _.PDLDialect = class extends _.Dialect {
                     parser.parseOptionalComma();
                 }
             }
-            // Resolve operands with types
             for (let i = 0; i < unresolvedOperands.length; i++) {
                 parser.resolveOperand(unresolvedOperands[i], types[i] || null, result.operands);
             }
@@ -14790,6 +15710,7 @@ _.PDLDialect = class extends _.Dialect {
             }
             parser.parseOptionalRParen();
         }
+        result.addTypes([new _.Type('!pdl.operation')]);
         return true;
     }
 
@@ -14817,26 +15738,15 @@ _.PDLDialect = class extends _.Dialect {
         return true;
     }
 
-    parseRangeType(parser, result) {
-        // If arguments were provided, infer the result type from the argument list.
-        // Otherwise, parse the type as a trailing type.
-        const hasArguments = result.operands.length > 0;
-        if (hasArguments) {
-            // Infer result type from first operand's element type
-            const firstType = result.operands[0]?.type;
-            if (firstType) {
-                // Extract element type from range type if needed
-                let elementType = firstType;
-                if (typeof elementType === 'string' && elementType.startsWith('!pdl.range<')) {
-                    elementType = elementType.replace(/^!pdl\.range</, '').replace(/>$/, '');
-                }
-                const resultType = `!pdl.range<${elementType}>`;
-                result.addTypes([resultType]);
-            }
-        } else if (parser.parseOptionalColon()) {
-            // Parse `: type` for empty range
+    parseRangeType(parser, op, argumentTypes, resultTypes) {
+        if (argumentTypes && argumentTypes.length > 0) {
+            const elementType = _.pdl.RangeType.getElementTypeOrSelf(argumentTypes[0]);
+            resultTypes.push(new _.pdl.RangeType(elementType));
+            return true;
+        }
+        if (parser.parseOptionalColon()) {
             const type = parser.parseType();
-            result.addTypes([type]);
+            resultTypes.push(type);
         }
         return true;
     }
@@ -14850,7 +15760,7 @@ _.PDLDialect = class extends _.Dialect {
             result.addTypes([type]);
         } else {
             // Default to !pdl.range<value> when no explicit type is given
-            result.addTypes(['!pdl.range<!pdl.value>']);
+            result.addTypes([new _.Type('!pdl.range<!pdl.value>')]);
         }
         return true;
     }
@@ -14863,22 +15773,6 @@ _.PDLInterpDialect = class extends _.Dialect {
         this.registerCustomDirective('CreateOperationOpAttributes', this.parseCreateOperationOpAttributes.bind(this));
         this.registerCustomDirective('CreateOperationOpResults', this.parseCreateOperationOpResults.bind(this));
         this.registerCustomDirective('RangeType', this.parseRangeType.bind(this));
-    }
-
-    parseRangeType(parser, result) {
-        if (result.operands.length > 0 && result.operands[0].type) {
-            let elementType = result.operands[0].type;
-            if (typeof elementType === 'string' && elementType.startsWith('!pdl.range<')) {
-                elementType = elementType.replace(/^!pdl\.range</, '').replace(/>$/, '');
-            }
-            const resultType = `!pdl.range<${elementType}>`;
-            result.addTypes([resultType]);
-            return;
-        }
-        if (parser.parseOptionalColon()) {
-            const resultType = parser.parseType();
-            result.addTypes([resultType]);
-        }
     }
 
     parseOperation(parser, result) {
@@ -14964,22 +15858,48 @@ _.PDLInterpDialect = class extends _.Dialect {
                 types.push(type);
             } while (parser.parseOptionalComma());
         }
-        // Resolve all operands
         for (let i = 0; i < unresolvedOperands.length; i++) {
             const type = i < types.length ? types[i] : null;
             parser.resolveOperand(unresolvedOperands[i], type, result.operands);
         }
         parser.parseRParen();
     }
+
+    parseRangeType(parser, op, argumentTypes, resultTypes) {
+        if (argumentTypes && argumentTypes.length > 0) {
+            const elementType = _.pdl.RangeType.getElementTypeOrSelf(argumentTypes[0]);
+            resultTypes.push(new _.pdl.RangeType(elementType));
+            return true;
+        }
+        if (parser.parseOptionalColon()) {
+            const type = parser.parseType();
+            resultTypes.push(type);
+        }
+        return true;
+    }
 };
 
-_.PtrDialect = class extends _.Dialect {
+_.ptr = {};
+
+_.ptr.PtrType = class extends _.Type {
+
+    constructor(memorySpace) {
+        super(null);
+        this.memorySpace = memorySpace;
+    }
+
+    toString() {
+        return `!ptr.ptr<${this.memorySpace}>`;
+    }
+};
+
+_.ptr.PtrDialect = class extends _.Dialect {
 
     constructor(operations) {
         super(operations, 'ptr');
         this.registerCustomAttribute('EnumProp', this.parseEnumProp.bind(this));
         this.registerCustomAttribute('Ptr_PtrDiffFlags', this.parsePtrDiffFlags.bind(this));
-        this.registerCustomType('Ptr_PtrType', this.parsePtrTypeShorthand.bind(this));
+        this.registerCustomType('Ptr_PtrType', this.parsePtrType.bind(this));
     }
 
     parseEnumProp(parser, type) {
@@ -14994,12 +15914,41 @@ _.PtrDialect = class extends _.Dialect {
         return null;
     }
 
-    parsePtrTypeShorthand(parser) {
+    parsePtrType(parser) {
         if (parser.match('<')) {
             const content = parser.skip('<');
-            return new _.Type(`!ptr.ptr${content}`);
+            const memorySpace = content.slice(1, -1);
+            return new _.ptr.PtrType(memorySpace);
         }
         return parser.parseType();
+    }
+
+    inferResultTypes(op, vars) {
+        if (op.op === 'ptr.ptr_add' && op.operands.length >= 2) {
+            const baseType = op.operands[0].type;
+            const offsetType = op.operands[1].type;
+            const offsetIsShaped = offsetType instanceof _.VectorType || offsetType instanceof _.RankedTensorType;
+            if (!offsetIsShaped) {
+                if (baseType) {
+                    op.addTypes([baseType]);
+                }
+                return;
+            }
+            const baseIsShaped = baseType instanceof _.VectorType || baseType instanceof _.RankedTensorType;
+            if (!baseIsShaped) {
+                if (offsetType instanceof _.VectorType) {
+                    op.addTypes([new _.VectorType(offsetType.dimensions, baseType, offsetType.scalableDims)]);
+                } else if (offsetType instanceof _.RankedTensorType) {
+                    op.addTypes([new _.RankedTensorType(offsetType.shape, baseType, offsetType.encoding)]);
+                }
+                return;
+            }
+            if (baseType) {
+                op.addTypes([baseType]);
+            }
+            return;
+        }
+        super.inferResultTypes(op, vars);
     }
 };
 
@@ -15048,13 +15997,9 @@ _.EmitCDialect = class extends _.Dialect {
                 const type = parser.parseType();
                 // Function type is (inputs) -> outputs
                 // We extract the result type from the function type
-                if (type && type.value) {
+                if (type instanceof _.FunctionType) {
                     result.addAttribute('type', type);
-                    // Try to extract result type from function type
-                    const match = type.value.match(/\) -> (.+)$/);
-                    if (match) {
-                        result.addTypes([new _.Type(match[1])]);
-                    }
+                    result.addTypes(type.results);
                 }
             }
             if (parser.match('{')) {
@@ -15195,46 +16140,80 @@ _.AsukaDialect = class extends _.Dialect {
     }
 };
 
-_.AsyncDialect = class extends _.Dialect {
+_.async = {};
+
+_.async.TokenType = class extends _.Type {
+
+    constructor() {
+        super(null);
+    }
+
+    toString() {
+        return '!async.token';
+    }
+};
+
+_.async.GroupType = class extends _.Type {
+
+    constructor() {
+        super(null);
+    }
+
+    toString() {
+        return '!async.group';
+    }
+};
+
+_.async.ValueType = class extends _.Type {
+
+    constructor(valueType) {
+        super(null);
+        this.valueType = valueType;
+    }
+
+    toString() {
+        const inner = this.valueType?.toString ? this.valueType.toString() : this.valueType;
+        return `!async.value<${inner}>`;
+    }
+
+    static parse(parser) {
+        if (parser.accept('<')) {
+            const innerType = parser.parseType();
+            parser.expect('>');
+            return new _.async.ValueType(innerType);
+        }
+        return parser.parseType();
+    }
+};
+
+_.async.AsyncDialect = class extends _.Dialect {
 
     constructor(operations) {
         super(operations, 'async');
         this.registerCustomDirective('AwaitResultType', this.parseAwaitResultType.bind(this));
-        this.registerCustomType('Async_ValueType', this.parseValueTypeShorthand.bind(this));
+        this.registerCustomType('Async_ValueType', (parser) => _.async.ValueType.parse(parser));
     }
 
-    parseType(parser, dialectName) {
-        const typeName = parser.parseOptionalKeyword();
-        if (!typeName) {
-            return null;
+    parseType(parser, dialect) {
+        const mnemonic = parser.parseOptionalKeyword();
+        if (mnemonic === 'coro.handle' || mnemonic === 'coro.id' || mnemonic === 'coro.state') {
+            return new _.Type(`!${dialect}.${mnemonic}`);
         }
-        let type = `!${dialectName}.${typeName}`;
-        // Handle coro.* types (coro.id, coro.handle, coro.state)
-        if (typeName === 'coro') {
-            if (parser.accept('.')) {
-                const subType = parser.parseOptionalKeyword();
-                if (subType) {
-                    type += `.${subType}`;
-                }
+        if (mnemonic === 'token') {
+            return new _.async.TokenType();
+        }
+        if (mnemonic === 'group') {
+            return new _.async.GroupType();
+        }
+        if (mnemonic === 'value') {
+            if (parser.accept('<')) {
+                const innerType = parser.parseType();
+                parser.expect('>');
+                return new _.async.ValueType(innerType);
             }
-            return new _.Type(type);
+            return new _.async.ValueType(null);
         }
-        const simpleTypes = ['token', 'group'];
-        if (simpleTypes.includes(typeName)) {
-            return new _.Type(type);
-        }
-        if (typeName === 'value') {
-            if (parser.match('<')) {
-                const content = parser.skip('<');
-                type += content;
-            }
-            return new _.Type(type);
-        }
-        // Fallback for unknown async types
-        if (parser.match('<')) {
-            type += parser.skip('<');
-        }
-        return new _.Type(type);
+        throw new mlir.Error(`Unknown '${dialect}' type '${mnemonic}' ${parser.getNameLoc()}`);
     }
 
     parseOperation(parser, result) {
@@ -15269,29 +16248,22 @@ _.AsyncDialect = class extends _.Dialect {
             }
             parser.parseRParen();
         }
+        const valueTypes = [];
         if (parser.parseOptionalArrow()) {
             if (parser.parseOptionalLParen()) {
                 while (!parser.match(')')) {
-                    const resultType = parser.parseType();
-                    if (result.types.length < 1) {
-                        result.addTypes(['!async.token']);
-                    }
-                    result.addTypes([resultType]);
+                    valueTypes.push(parser.parseType());
                     if (!parser.parseOptionalComma()) {
                         break;
                     }
                 }
                 parser.parseRParen();
             } else {
-                const resultType = parser.parseType();
-                if (result.types.length < 1) {
-                    result.addTypes(['!async.token']);
-                }
-                result.addTypes([resultType]);
+                valueTypes.push(parser.parseType());
             }
-        } else if (result.types.length === 1 && !result.types[0]) {
-            result.types[0] = '!async.token';
         }
+        result.addTypes([new _.async.TokenType()]);
+        result.addTypes(valueTypes);
         parser.parseOptionalAttrDictWithKeyword(result.attributes);
         if (parser.match('{')) {
             const region = result.addRegion();
@@ -15320,32 +16292,14 @@ _.AsyncDialect = class extends _.Dialect {
         return true;
     }
 
-    parseAwaitResultType(parser, op, operandTypeArg, resultTypeArg) {
-        // custom<AwaitResultType>(type($operand), type($result))
-        // This parses the operand type and derives the result type
+    parseAwaitResultType(parser, op, operandTypeArg) {
         const operandType = parser.parseType();
-        if (operandTypeArg && op.operands.length > 0) {
-            op.operands[0].type = operandType;
+        if (Array.isArray(operandTypeArg)) {
+            operandTypeArg.push(operandType);
         }
-        const operandTypeStr = operandType ? operandType.toString() : '';
-        if (operandTypeStr && operandTypeStr.startsWith('!async.value')) {
-            const match = operandTypeStr.match(/!async\.value<(.+)>/);
-            if (match && resultTypeArg) {
-                // Extract the inner type and set it as the result type
-                const [, innerType] = match;
-                if (op.types.length > 0) {
-                    op.types[0] = new _.Type(innerType);
-                }
-            }
+        if (operandType instanceof _.async.ValueType && operandType.valueType) {
+            op.addTypes([operandType.valueType]);
         }
-    }
-
-    parseValueTypeShorthand(parser) {
-        if (parser.match('<')) {
-            const content = parser.skip('<');
-            return new _.Type(`!async.value${content}`);
-        }
-        return parser.parseType();
     }
 };
 
@@ -15381,7 +16335,6 @@ _.ArithDialect = class extends _.Dialect {
                     result.addTypes([resultType]);
                 }
             } else {
-                // Single type for all
                 const types = unresolvedOperands.map(() => condType);
                 parser.resolveOperands(unresolvedOperands, types, result.operands);
                 if (result.types.length > 0) {
@@ -15403,6 +16356,7 @@ _.BuiltinDialect = class extends _.Dialect {
 
     constructor(operations) {
         super(operations, 'builtin');
+        this.blobManager = new Map();
     }
 
     parseOperation(parser, result) {
@@ -15504,7 +16458,7 @@ _.BuiltinDialect = class extends _.Dialect {
             }
             case 18: { // UnrankedTensorType
                 const elementType = reader.readType();
-                return new _.Type(`tensor<*x${elementType.toString()}>`);
+                return new _.UnrankedTensorType(elementType);
             }
             case 19: { // VectorType
                 const shape = reader.readSignedVarInts();
@@ -15602,12 +16556,12 @@ _.BuiltinDialect = class extends _.Dialect {
                         value |= (word << BigInt(i * 64));
                     }
                 }
-                return new _.IntegerAttr(value, type);
+                return new _.IntegerAttr(type, value);
             }
             case 9: { // FloatAttr
                 const type = reader.readType();
                 const value = reader.readAPFloatWithKnownSemantics(type);
-                return new _.FloatAttr(value, type);
+                return new _.FloatAttr(type, value);
             }
             case 10: { // CallSiteLoc
                 const caller = reader.readAttribute();
@@ -15653,8 +16607,10 @@ _.BuiltinDialect = class extends _.Dialect {
                 return { name: 'loc', value: 'unknown' };
             case 16: { // DenseResourceElementsAttr
                 const type = reader.readType();
-                const handleIdx = reader.readVarInt();
-                return new _.DenseResourceElementsAttr(`resource<${handleIdx}>`, type);
+                const resource = reader.readResourceHandle();
+                const blobData = resource && resource.value && resource.value.kind === 'blob' ? resource.value.data : null;
+                const handle = new _.DenseResourceElementsHandle(resource ? resource.key : 'unknown', blobData);
+                return new _.DenseResourceElementsAttr(type, handle);
             }
             case 17: { // DenseArrayAttr
                 const type = reader.readType();
@@ -15699,6 +16655,22 @@ _.BuiltinDialect = class extends _.Dialect {
             default:
                 return { name: 'builtin', value: `<builtin code ${typeCode}>` };
         }
+    }
+
+    declareResource(key) {
+        if (!this.blobManager.has(key)) {
+            this.blobManager.set(key, new _.DenseResourceElementsHandle(key));
+        }
+        return this.blobManager.get(key);
+    }
+
+    getResourceKey(handle) {
+        return handle.key;
+    }
+
+    parseResource(entry) {
+        const blob = entry.parseAsBlob();
+        this.blobManager.get(entry.key).blob = blob;
     }
 };
 
@@ -15783,6 +16755,20 @@ _.BufferizationDialect = class extends _.Dialect {
             return true;
         }
         return super.parseOperation(parser, result);
+    }
+
+    inferResultTypes(op, vars) {
+        if (op.op === 'bufferization.dealloc') {
+            // DeallocOp::inferReturnTypes - one i1 per retained memref
+            const retainedEntry = vars.get('retained');
+            const numRetained = retainedEntry?.operands?.length || 0;
+            const i1Type = new _.IntegerType('i1');
+            for (let i = 0; i < numRetained; i++) {
+                op.addTypes([i1Type]);
+            }
+            return;
+        }
+        super.inferResultTypes(op, vars);
     }
 };
 
@@ -16247,12 +17233,12 @@ _.ShapeDialect = class extends _.Dialect {
         super(operations, 'shape');
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (!typeName) {
             return null;
         }
-        let type = `!${dialectName}.${typeName}`;
+        let type = `!${dialect}.${typeName}`;
         if (typeName === 'value' && parser.match('_')) {
             parser.expect('_');
             const subType = parser.expect('id');
@@ -16290,7 +17276,6 @@ _.ShapeDialect = class extends _.Dialect {
             return false;
         }
         const unresolvedWitness = parser.parseOperand();
-        // Witness has type !shape.witness
         const witnessType = new _.Type('!shape.witness');
         parser.resolveOperand(unresolvedWitness, witnessType, result.operands);
         if (parser.parseOptionalArrow()) {
@@ -16521,13 +17506,11 @@ _.SparseTensorDialect = class extends _.Dialect {
             result.addTypes(types);
             resultTypes.push(...types);
         }
-        // Build region args from iter_args
         const regionArgs = [];
         for (let i = 0; i < iterArgNames.length; i++) {
             const argType = resultTypes[i] || null;
             regionArgs.push({ name: iterArgNames[i], type: argType });
         }
-        // Resolve tensor operands
         for (let i = 0; i < unresolvedTensors.length; i++) {
             const tensorType = tensorTypes[i] || null;
             parser.resolveOperand(unresolvedTensors[i], tensorType, result.operands);
@@ -16658,7 +17641,7 @@ _.GpuDialect = class extends _.Dialect {
                 if (parser.getNumResults() === 0) {
                     throw new mlir.Error(`Operation '${result.op}' needs to be named when marked 'async' ${parser.location()}`);
                 }
-                result.addTypes(['!gpu.async.token']);
+                result.addTypes([new _.Type('!gpu.async.token')]);
             }
             const asyncDeps = parser.parseOperandList('optionalSquare');
             // Resolve with null type (async token type will be inferred)
@@ -16748,7 +17731,6 @@ _.GpuDialect = class extends _.Dialect {
                 const types = parser.parseTypeListNoParens();
                 parser.resolveOperands(unresolvedArgs, types, result.operands);
             } else {
-                // No types provided, resolve with null
                 for (const arg of unresolvedArgs) {
                     parser.resolveOperand(arg, null, result.operands);
                 }
@@ -16809,10 +17791,26 @@ _.GpuDialect = class extends _.Dialect {
         }
     }
 
-    parseAsyncDependencies(parser /*, op, args */) {
-        parser.accept('id', 'async');
-        if (parser.match('[')) {
-            parser.skip('[');
+    parseAsyncDependencies(parser, op, asyncTokenTypes, asyncDependencies) {
+        // custom<AsyncDependencies>(type($asyncToken), $asyncDependencies)
+        // If 'async' keyword is present, operation has async result token
+        const hasAsync = parser.accept('id', 'async');
+        if (hasAsync && Array.isArray(asyncTokenTypes)) {
+            asyncTokenTypes.push(new _.Type('!gpu.async.token'));
+        }
+        // Parse optional dependency list [%dep1, %dep2, ...]
+        if (parser.parseOptionalLSquare()) {
+            while (!parser.match(']')) {
+                if (Array.isArray(asyncDependencies)) {
+                    asyncDependencies.push(parser.parseOperand());
+                } else {
+                    parser.parseOperand();
+                }
+                if (!parser.parseOptionalComma()) {
+                    break;
+                }
+            }
+            parser.parseRSquare();
         }
     }
 
@@ -16831,6 +17829,19 @@ _.ArmSMEDialect = class extends _.Dialect {
         this.registerCustomAttribute('ArmSME_TypeSizeAttr', this.parseEnumFlagsAngleBracketComma.bind(this));
         this.registerCustomAttribute('ArmSME_TileSliceLayoutAttr', this.parseEnumFlagsAngleBracketComma.bind(this));
         this.registerCustomAttribute('ArmSME_CombiningKindAttr', this.parseEnumFlagsAngleBracketComma.bind(this));
+    }
+
+    inferResultTypes(op, vars) {
+        if (op.op === 'arm_sme.outerproduct' && op.operands.length >= 2) {
+            const lhsType = op.operands[0].type;
+            if (lhsType instanceof _.VectorType && lhsType.shape.length === 1 && lhsType.scalableDims?.[0]) {
+                const size = lhsType.shape[0];
+                const tileType = new _.VectorType([size, size], lhsType.elementType, [true, true]);
+                op.addTypes([tileType]);
+                return;
+            }
+        }
+        super.inferResultTypes(op, vars);
     }
 };
 
@@ -16943,7 +17954,6 @@ _.NVVMDialect = class extends _.Dialect {
                     result.addTypes(funcType.results);
                 }
             } else {
-                // No type info - resolve from scope
                 for (const unresolved of unresolvedOperands) {
                     parser.resolveOperand(unresolved, null, result.operands);
                 }
@@ -17048,6 +18058,7 @@ _.OpenMPDialect = class extends _.Dialect {
         this.registerCustomDirective('ScheduleClause', this.parseScheduleClause.bind(this));
         this.registerCustomDirective('AllocateAndAllocator', this.parseAllocateAndAllocator.bind(this));
         this.registerCustomDirective('LinearClause', this.parseLinearClause.bind(this));
+        this.registerCustomDirective('UniformClause', this.parseUniformClause.bind(this));
         this.registerCustomDirective('OrderClause', this.parseOrderClause.bind(this));
         this.registerCustomDirective('Copyprivate', this.parseCopyprivate.bind(this));
         this.registerCustomDirective('GrainsizeClause', this.parseGranularityClause.bind(this));
@@ -17070,6 +18081,9 @@ _.OpenMPDialect = class extends _.Dialect {
         }
         if (result.op === 'omp.unroll_heuristic') {
             return this.parseUnrollHeuristicOp(parser, result);
+        }
+        if (result.op === 'omp.map.bounds') {
+            return this.parseMapBoundsOp(parser, result);
         }
         if (result.op === 'omp.target_allocmem') {
             const unresolvedDevice = parser.parseOperand();
@@ -17102,7 +18116,7 @@ _.OpenMPDialect = class extends _.Dialect {
             }
             parser.parseOptionalAttrDict(result.attributes);
             result.addAttribute('operandSegmentSizes', [1, unresolvedTypeparams.length, unresolvedShape.length]);
-            result.addTypes(['i64']);
+            result.addTypes([new _.IntegerType('i64')]);
             return true;
         }
         return super.parseOperation(parser, result);
@@ -17250,6 +18264,36 @@ _.OpenMPDialect = class extends _.Dialect {
         return true;
     }
 
+    parseMapBoundsOp(parser, result) {
+        // oilist(lower_bound(...) | upper_bound(...) | extent(...) | stride(...) | start_idx(...)) attr-dict
+        result.compatibility = true;
+        const operandSegmentSizes = [0, 0, 0, 0, 0]; // lower_bound, upper_bound, extent, stride, start_idx
+        const keywords = ['lower_bound', 'upper_bound', 'extent', 'stride', 'start_idx'];
+        while (true) {
+            let matched = false;
+            for (let i = 0; i < keywords.length; i++) {
+                if (parser.accept('id', keywords[i])) {
+                    parser.parseLParen();
+                    const operand = parser.parseOperand();
+                    parser.parseColon();
+                    const type = parser.parseType();
+                    parser.resolveOperand(operand, type, result.operands);
+                    parser.parseRParen();
+                    operandSegmentSizes[i] = 1;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                break;
+            }
+        }
+        parser.parseOptionalAttrDict(result.attributes);
+        result.addAttribute('operandSegmentSizes', operandSegmentSizes);
+        result.addTypes([new _.Type('!omp.map_bounds_ty')]);
+        return true;
+    }
+
     parseParenthesizedEnumAttr(parser) {
         if (parser.parseOptionalLParen()) {
             const value = parser.parseOptionalKeyword();
@@ -17298,6 +18342,21 @@ _.OpenMPDialect = class extends _.Dialect {
         parser.resolveOperands(unresolvedLinearVars, linearVarTypes, result.operands);
         // Step vars typically have same type as linear vars
         parser.resolveOperands(unresolvedStepVars, linearVarTypes, result.operands);
+    }
+
+    parseUniformClause(parser, result) {
+        const unresolvedVars = [];
+        const varTypes = [];
+        do {
+            if (!parser.match('%')) {
+                break;
+            }
+            unresolvedVars.push(parser.parseOperand());
+            parser.parseColon();
+            const type = parser.parseType();
+            varTypes.push(type);
+        } while (parser.parseOptionalComma());
+        parser.resolveOperands(unresolvedVars, varTypes, result.operands);
     }
 
     parseCopyprivate(parser, op, varsAttr, typesAttr, symsAttr) {
@@ -17806,7 +18865,6 @@ _.OpenMPDialect = class extends _.Dialect {
                             }
                         }
                     }
-                    // Resolve operands
                     for (let i = 0; i < unresolvedOperands.length; i++) {
                         const type = i < types.length ? types[i] : null;
                         parser.resolveOperand(unresolvedOperands[i], type, result.operands);
@@ -17902,7 +18960,36 @@ _.OpenMPDialect = class extends _.Dialect {
     }
 };
 
-_.LLVMDialect = class extends _.Dialect {
+_.LLVM = {};
+
+_.LLVM.LLVMFunctionType = class extends _.Type {
+
+    constructor(returnType, params, varArg = false) {
+        super(null);
+        this.returnType = returnType;
+        this.params = params || [];
+        this.varArg = varArg;
+    }
+
+    get inputs() {
+        return this.params;
+    }
+
+    get results() {
+        return this.returnType ? [this.returnType] : [];
+    }
+
+    toString() {
+        const params = this.params.map((t) => t.toString());
+        if (this.varArg) {
+            params.push('...');
+        }
+        const returnType = this.returnType ? this.returnType.toString() : 'void';
+        return `!llvm.func<${returnType} (${params.join(', ')})>`;
+    }
+};
+
+_.LLVM.LLVMDialect = class extends _.Dialect {
 
     constructor(operations, name = 'llvm') {
         super(operations, name);
@@ -17952,22 +19039,74 @@ _.LLVMDialect = class extends _.Dialect {
     }
 
     parseLLVMPointerType(parser) {
-        // Try parsing shorthand syntax first: <addressSpace>
         if (parser.match('<')) {
             const content = parser.skip('<');
-            // content includes delimiters like "<1>", extract the inner value
             const inner = content.startsWith('<') && content.endsWith('>') ? content.slice(1, -1) : content;
-            // If inner content is a number, it's the address space
             if (/^\d+$/.test(inner)) {
                 return new _.Type(`!llvm.ptr<${inner}>`);
             }
-            // Otherwise, it might be something else - fall through to standard parsing
         }
-        // Fall back to standard type parsing (!llvm.ptr or !llvm.ptr<addressSpace>)
         return parser.parseType();
     }
 
-    parseInsertExtractValueElementType(/* parser, op, args */) {
+    getInsertExtractValueElementType(containerType, position) {
+        let llvmType = containerType.toString ? containerType.toString() : String(containerType);
+        for (const idx of position) {
+            const arrayMatch = llvmType.match(/^!llvm\.array<(\d+)\s*x\s*(.+)>$/);
+            if (arrayMatch) {
+                llvmType = arrayMatch[2].trim();
+                continue;
+            }
+            const structMatch = llvmType.match(/^!llvm\.struct<(?:"[^"]*",\s*)?\((.+)\)>$/);
+            if (structMatch) {
+                const elementsStr = structMatch[1];
+                const body = [];
+                let depth = 0;
+                let current = '';
+                for (const char of elementsStr) {
+                    if (char === '<' || char === '(' || char === '[' || char === '{') {
+                        depth++;
+                        current += char;
+                    } else if (char === '>' || char === ')' || char === ']' || char === '}') {
+                        depth--;
+                        current += char;
+                    } else if (char === ',' && depth === 0) {
+                        body.push(current.trim());
+                        current = '';
+                    } else {
+                        current += char;
+                    }
+                }
+                if (current.trim()) {
+                    body.push(current.trim());
+                }
+                if (idx >= 0 && idx < body.length) {
+                    llvmType = body[idx];
+                    continue;
+                }
+            }
+            break;
+        }
+        return llvmType;
+    }
+
+    parseInsertExtractValueElementType(parser, op, resultTypes, containerTypes, positionArg) {
+        // Infer the value type from the container type and position.
+        // resultTypes = op.types (array to populate)
+        // containerTypes = array of container types from parsing
+        // positionArg = position attribute value (ArrayAttr or array)
+        if (containerTypes && containerTypes.length > 0) {
+            const containerType = containerTypes[0];
+            // Use the position argument if provided, otherwise fall back to op.attributes
+            const positionAttr = positionArg === undefined ? op.attributes.get('position') : positionArg;
+            const position = positionAttr && positionAttr.value ? positionAttr.value : positionAttr;
+            if (position && Array.isArray(position) && position.length > 0) {
+                const valueType = this.getInsertExtractValueElementType(containerType, position);
+                if (valueType && resultTypes.length === 0) {
+                    resultTypes.push(new _.Type(valueType));
+                }
+            }
+        }
     }
 
     parseLLVMLinkage(parser, op /*, args */) {
@@ -18020,18 +19159,41 @@ _.LLVMDialect = class extends _.Dialect {
         return true; // Success
     }
 
-    parseShuffleType(/* parser, op, args */) {
+    parseShuffleType(parser, op, v1Types, resTypes, maskAttr) {
         // custom<ShuffleType>(ref(type($v1)), type($res), ref($mask))
-        // This directive doesn't parse anything - it computes the result type
-        // based on the input vector type and mask length.
-        // args[0] = ref(type($v1)) - input type
-        // args[1] = type($res) - result type to populate
-        // args[2] = ref($mask) - mask attribute
-
-        // The result type has the same element type as input, but length = mask.size
-        // Since we can't easily compute this in JS without full type info,
-        // we do nothing here and let the standard assembly format handle it.
-        // The reference impl computes: getVectorType(v1Type.elementType, mask.size())
+        // Computes the result type: same element type as input, length = mask.size()
+        if (resTypes.length > 0) {
+            return; // Result type already set
+        }
+        if (!v1Types || v1Types.length === 0 || !maskAttr) {
+            return;
+        }
+        const v1Type = v1Types[0];
+        const typeStr = v1Type.toString ? v1Type.toString() : String(v1Type);
+        // Parse vector type: vector<[N]xT> or vector<NxT>
+        const vecMatch = typeStr.match(/^vector<(?:\[)?(\d+)(?:\])?\s*x\s*(.+)>$/);
+        if (!vecMatch) {
+            return;
+        }
+        const elemType = vecMatch[2];
+        const isScalable = typeStr.includes('[') && typeStr.includes(']');
+        // Get mask length
+        let maskLen = 0;
+        const mask = maskAttr.value === undefined ? maskAttr : maskAttr.value;
+        if (Array.isArray(mask)) {
+            maskLen = mask.length;
+        } else if (typeof mask === 'string') {
+            const stripped = mask.replace(/[[\]]/g, '').trim();
+            if (stripped) {
+                maskLen = stripped.split(',').length;
+            }
+        }
+        if (maskLen > 0) {
+            const resultTypeStr = isScalable ?
+                `vector<[${maskLen}]x${elemType}>` :
+                `vector<${maskLen}x${elemType}>`;
+            op.addTypes([new _.Type(resultTypeStr)]);
+        }
     }
 
     // Parse switch operation cases
@@ -18122,12 +19284,12 @@ _.LLVMDialect = class extends _.Dialect {
         // to properly associate operands with their successors
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (!typeName) {
             return null;
         }
-        let type = `!${dialectName}.${typeName}`;
+        let type = `!${dialect}.${typeName}`;
         if (parser.match('<')) {
             const content = parser.skip('<');
             type += content;
@@ -18311,7 +19473,6 @@ _.LLVMDialect = class extends _.Dialect {
                     }
                     parser.parseRParen();
                 }
-                // Resolve operands properly
                 for (let i = 0; i < unresolvedOperands.length; i++) {
                     const type = i < types.length ? types[i] : null;
                     parser.resolveOperand(unresolvedOperands[i], type, op.operands);
@@ -18337,11 +19498,12 @@ _.LLVMDialect = class extends _.Dialect {
         if (parser.match('{')) {
             parser.parseAttributeDict(result.attributes);
         }
-        const types = parser.parseColonTypeList();
-        parser.resolveOperands([arraySize], types, result.operands);
-        if (parser.parseOptionalArrow()) {
-            const resultType = parser.parseType();
-            result.types = [resultType];
+        // Parse function type: (operandType) -> resultType
+        parser.parseColon();
+        const fnType = parser.parseFunctionType();
+        if (fnType instanceof _.FunctionType) {
+            parser.resolveOperands([arraySize], fnType.inputs, result.operands);
+            result.addTypes(fnType.results);
         }
         return true;
     }
@@ -18498,6 +19660,14 @@ _.LLVMDialect = class extends _.Dialect {
         parser.parseColon();
         const type = parser.parseType();
         parser.resolveOperands([lhs, rhs], [type, type], result.operands);
+        // Result type is i1 (or vector/tensor of i1 for vector/tensor operands)
+        let resultType = new _.IntegerType('i1');
+        if (type instanceof _.VectorType) {
+            resultType = new _.VectorType(type.shape, new _.IntegerType('i1'), type.scalableDims);
+        } else if (type instanceof _.RankedTensorType) {
+            resultType = new _.RankedTensorType(type.shape, new _.IntegerType('i1'), type.encoding);
+        }
+        result.addTypes([resultType]);
         return true;
     }
 
@@ -18685,7 +19855,7 @@ _.LLVMDialect = class extends _.Dialect {
             parser.parseFunctionResultList(results, resultAttrs);
         }
         const returnType = results.length > 0 ? results[0] : null;
-        const type = new _.LLVMFunctionType(returnType, params, argResult.isVariadic);
+        const type = new _.LLVM.LLVMFunctionType(returnType, params, argResult.isVariadic);
         result.addAttribute('function_type', new _.TypeAttrOf(type));
         if (parser.accept('id', 'vscale_range')) {
             parser.parseLParen();
@@ -18711,7 +19881,7 @@ _.LLVMDialect = class extends _.Dialect {
     }
 };
 
-_.ROCDLDialect = class extends _.LLVMDialect {
+_.ROCDLDialect = class extends _.LLVM.LLVMDialect {
 
     constructor(operations) {
         super(operations, 'rocdl');
@@ -18748,7 +19918,6 @@ _.ROCDLDialect = class extends _.LLVMDialect {
         parser.parseColon();
         const resultType = parser.parseType();
         result.addTypes([resultType]);
-        // Resolve operands with null type (types are complex for buffer ops)
         for (const operand of unresolvedOperands) {
             parser.resolveOperand(operand, null, result.operands);
         }
@@ -18763,7 +19932,6 @@ _.ROCDLDialect = class extends _.LLVMDialect {
         }
         parser.parseColon();
         parser.parseType();
-        // Resolve operands
         for (const operand of unresolvedOperands) {
             parser.resolveOperand(operand, null, result.operands);
         }
@@ -18778,7 +19946,6 @@ _.ROCDLDialect = class extends _.LLVMDialect {
         }
         parser.parseColon();
         parser.parseType();
-        // Resolve operands
         for (const operand of unresolvedOperands) {
             parser.resolveOperand(operand, null, result.operands);
         }
@@ -18829,7 +19996,6 @@ _.XSMMDialect = class extends _.Dialect {
         parser.parseRParen();
         parser.parseColon();
         parser.parseType();
-        // Resolve operands
         for (const operand of unresolvedOperands) {
             parser.resolveOperand(operand, null, result.operands);
         }
@@ -18891,7 +20057,6 @@ _.XSMMDialect = class extends _.Dialect {
         }
         parser.parseColon();
         parser.parseType();
-        // Resolve operands
         for (const operand of unresolvedOperands) {
             parser.resolveOperand(operand, null, result.operands);
         }
@@ -18962,7 +20127,6 @@ _.VMDialect = class extends _.Dialect {
                     result.addAttribute('message', msg);
                 }
             }
-            // Resolve operands
             for (const unresolved of unresolvedOperands) {
                 parser.resolveOperand(unresolved, null, result.operands);
             }
@@ -19001,8 +20165,7 @@ _.VMDialect = class extends _.Dialect {
             parser.parseOptionalAttrDictWithKeyword(result.attributes);
             return true;
         }
-        // Handle vm.global.* declarations (but not store/load operations)
-        if (result.op.startsWith('vm.global.') && !result.op.startsWith('vm.global.store.') && !result.op.startsWith('vm.global.load.')) {
+        if (result.op.startsWith('vm.global.') && !result.op.startsWith('vm.global.store.') && !result.op.startsWith('vm.global.load.') && result.op !== 'vm.global.address') {
             result.compatibility = true;
             parser.parseOptionalVisibilityKeyword(result.attributes);
             if (parser.match('id', 'mutable')) {
@@ -19040,9 +20203,7 @@ _.VMDialect = class extends _.Dialect {
                 const name = parser.expect('string');
                 result.addAttribute('name', name);
             }
-            // Attr-dict
             parser.parseOptionalAttrDict(result.attributes);
-            // : type = value
             result.addTypes(parser.parseOptionalColonTypeList());
             if (parser.parseOptionalEqual()) {
                 const value = parser.parseAttribute();
@@ -19055,22 +20216,18 @@ _.VMDialect = class extends _.Dialect {
             }
             return true;
         }
-        // Handle vm.const.* operations (e.g., vm.const.i32.zero : i32, vm.const.i32 1 : i32, vm.const.ref.rodata @symbol : !vm.buffer)
-        if (result.op.startsWith('vm.const.') && result.op !== 'vm.const.i32' && result.op !== 'vm.const.ref.rodata' && result.op !== 'vm.const.ref.zero') {
-            if (result.op === 'vm.const.i32.zero') {
-                result.compatibility = true;
-            }
-            // Optional value or symbol reference
+        if (result.op === 'vm.const.i32.zero') {
+            result.compatibility = true;
             if (parser.match('int') || parser.match('float') || parser.match('string')) {
                 const value = parser.parseAttribute();
                 result.addAttribute('value', value.value === undefined ? value : value.value);
             } else if (parser.match('@')) {
-                // Handle symbol reference (e.g., @symbol_name)
                 const symbol = parser.expect('@');
                 result.addAttribute('rodata', symbol);
             }
             parser.parseOptionalAttrDict(result.attributes);
-            result.addTypes(parser.parseOptionalColonTypeList());
+            const types = parser.parseOptionalColonTypeList();
+            result.addTypes(types.length > 0 ? types : [new _.IntegerType('i32')]);
             return true;
         }
         // Handle vm.switch.ref operation
@@ -19098,7 +20255,6 @@ _.VMDialect = class extends _.Dialect {
                 resultType = parser.parseType();
                 result.addTypes([resultType]);
             }
-            // Resolve operands using resolveOperand (OpAsmParser interface method)
             for (const unresolved of unresolvedOperands) {
                 parser.resolveOperand(unresolved, resultType, result.operands);
             }
@@ -19312,58 +20468,66 @@ _.TFDeviceDialect = class extends _.Dialect {
     }
 
     parseReplicateOp(parser, result) {
+        let n = 1;
         if (!parser.parseOptionalLParen()) {
             parser.parseOptionalAttrDict(result.attributes);
-            if (parser.match('{')) {
-                const region = result.addRegion();
-                parser.parseRegion(region);
-            }
-            return true;
-        }
-        if (parser.match(')')) {
+        } else if (parser.match(')')) {
             parser.parseRParen();
             parser.parseOptionalAttrDict(result.attributes);
-            if (parser.match('{')) {
-                const region = result.addRegion();
-                parser.parseRegion(region);
-            }
-            return true;
-        }
-        do {
-            if (parser.match('[')) {
-                const unresolvedInputs = [];
-                parser.parseLSquare();
-                while (!parser.parseOptionalRSquare()) {
-                    unresolvedInputs.push(parser.parseOperand());
-                    if (!parser.parseOptionalComma()) {
-                        parser.parseRSquare();
-                        break;
+        } else {
+            do {
+                if (parser.match('[')) {
+                    const unresolvedInputs = [];
+                    parser.parseLSquare();
+                    while (!parser.parseOptionalRSquare()) {
+                        unresolvedInputs.push(parser.parseOperand());
+                        if (!parser.parseOptionalComma()) {
+                            parser.parseRSquare();
+                            break;
+                        }
                     }
+                    parser.expect('id', 'as');
+                    parser.parseOperand(); // block arg
+                    parser.parseColon();
+                    const type = parser.parseType();
+                    for (const input of unresolvedInputs) {
+                        parser.resolveOperand(input, type, result.operands);
+                    }
+                } else if (parser.match('%')) {
+                    const unresolvedValue = parser.parseOperand();
+                    parser.expect('id', 'as');
+                    parser.parseOperand(); // block arg
+                    parser.parseColon();
+                    const type = parser.parseType();
+                    parser.resolveOperand(unresolvedValue, type, result.operands);
+                } else {
+                    break;
                 }
-                parser.expect('id', 'as');
-                parser.parseOperand(); // block arg
-                parser.parseColon();
-                const type = parser.parseType();
-                // Resolve all replicated inputs with the same type
-                for (const input of unresolvedInputs) {
-                    parser.resolveOperand(input, type, result.operands);
-                }
-            } else if (parser.match('%')) {
-                const unresolvedValue = parser.parseOperand();
-                parser.expect('id', 'as');
-                parser.parseOperand(); // block arg
-                parser.parseColon();
-                const type = parser.parseType();
-                parser.resolveOperand(unresolvedValue, type, result.operands);
-            } else {
-                break;
-            }
-        } while (parser.parseOptionalComma());
-        parser.parseRParen();
-        parser.parseOptionalAttrDict(result.attributes);
+            } while (parser.parseOptionalComma());
+            parser.parseRParen();
+            parser.parseOptionalAttrDict(result.attributes);
+        }
+        n = result.attributes.get('n').value;
+        // Parse region
         if (parser.match('{')) {
             const region = result.addRegion();
             parser.parseRegion(region);
+            // Get result types from the terminator, replicated n times
+            if (region.blocks.length > 0) {
+                const block = region.blocks[0];
+                if (block.operations.length > 0) {
+                    const terminator = block.operations[block.operations.length - 1];
+                    if (terminator.operands) {
+                        for (const operand of terminator.operands) {
+                            if (operand.type) {
+                                for (let i = 0; i < n; i++) {
+                                    result.addTypes([operand.type]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         return true;
     }
@@ -19475,7 +20639,7 @@ _.TFGDialect = class extends _.Dialect {
             const type = parser.parseType();
             if (type instanceof _.FunctionType) {
                 parser.resolveOperands(unresolvedArgs, type.inputs, result.operands);
-                parser.resolveOperands(unresolvedCtls, unresolvedCtls.map(() => '!tfg.control'), result.operands);
+                parser.resolveOperands(unresolvedCtls, unresolvedCtls.map(() => new _.Type('!tfg.control')), result.operands);
                 result.addTypes(type.results);
             } else {
                 // Parse remaining types in the comma-separated list (for return-like operations)
@@ -19484,13 +20648,13 @@ _.TFGDialect = class extends _.Dialect {
                     types.push(parser.parseType());
                 }
                 parser.resolveOperands(unresolvedArgs, types, result.operands);
-                parser.resolveOperands(unresolvedCtls, unresolvedCtls.map(() => '!tfg.control'), result.operands);
+                parser.resolveOperands(unresolvedCtls, unresolvedCtls.map(() => new _.Type('!tfg.control')), result.operands);
             }
         } else {
-            // No types - resolve with null
             parser.resolveOperands(unresolvedArgs, unresolvedArgs.map(() => null), result.operands);
-            parser.resolveOperands(unresolvedCtls, unresolvedCtls.map(() => '!tfg.control'), result.operands);
+            parser.resolveOperands(unresolvedCtls, unresolvedCtls.map(() => new _.Type('!tfg.control')), result.operands);
         }
+        result.addTypes([new _.Type('!tfg.control')]);
     }
 };
 
@@ -19500,12 +20664,12 @@ _.TFExecutorDialect = class extends _.Dialect {
         super(operations, 'tf_executor');
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (!typeName) {
             return null;
         }
-        const type = `!${dialectName}.${typeName}`;
+        const type = `!${dialect}.${typeName}`;
         if (typeName === 'control' || typeName === 'token') {
             return new _.Type(type);
         }
@@ -19535,15 +20699,13 @@ _.TFExecutorDialect = class extends _.Dialect {
             }
             parser.parseColon();
             const type = parser.parseType();
-            const typeStr = type.toString();
-            // Resolve operands with their types
-            parser.resolveOperand(unresolvedData, typeStr, result.operands);
-            parser.resolveOperand(unresolvedIndex, 'tensor<i32>', result.operands);
-            parser.resolveOperands(unresolvedControlInputs, unresolvedControlInputs.map(() => '!tf_executor.control'), result.operands);
+            parser.resolveOperand(unresolvedData, type, result.operands);
+            parser.resolveOperand(unresolvedIndex, new _.RankedTensorType([], new _.IntegerType('i32'), null), result.operands);
+            parser.resolveOperands(unresolvedControlInputs, unresolvedControlInputs.map(() => new _.Type('!tf_executor.control')), result.operands);
             for (let i = 0; i < numOuts; i++) {
-                result.addTypes([typeStr]);
+                result.addTypes([type]);
             }
-            result.addTypes(['!tf_executor.control']);
+            result.addTypes([new _.Type('!tf_executor.control')]);
             parser.parseOptionalAttrDict(result.attributes);
             return true;
         }
@@ -19557,10 +20719,15 @@ _.TFExecutorDialect = class extends _.Dialect {
                     parser.resolveOperands(unresolvedOperands, type.inputs, result.operands);
                     result.addTypes(type.results);
                 } else {
-                    const typeStr = type.toString();
-                    parser.resolveOperands(unresolvedOperands, unresolvedOperands.map(() => typeStr), result.operands);
-                    result.addTypes([typeStr]);
-                    result.addTypes(['!tf_executor.control']);
+                    parser.resolveOperands(unresolvedOperands, unresolvedOperands.map(() => type), result.operands);
+                    result.addTypes([type]);
+                    if (result.op === 'tf_executor.Switch') {
+                        result.addTypes([type]);
+                    }
+                    if (result.op === 'tf_executor.Merge') {
+                        result.addTypes([new _.RankedTensorType([], new _.IntegerType('i32'), null)]);
+                    }
+                    result.addTypes([new _.Type('!tf_executor.control')]);
                 }
             } else {
                 parser.resolveOperands(unresolvedOperands, unresolvedOperands.map(() => null), result.operands);
@@ -19596,12 +20763,10 @@ _.TFExecutorDialect = class extends _.Dialect {
             parser.resolveOperands(unresolvedOperands, type.inputs, result.operands);
             result.addTypes(type.results);
         } else {
-            const typeStr = type.toString();
-            // First operand gets the parsed type, rest get control type
-            const resolveTypes = unresolvedOperands.map((_, i) => i === 0 ? typeStr : '!tf_executor.control');
+            const resolveTypes = unresolvedOperands.map((v, i) => i === 0 ? type : new _.Type('!tf_executor.control'));
             parser.resolveOperands(unresolvedOperands, resolveTypes, result.operands);
-            result.addTypes([typeStr]);
-            result.addTypes(['!tf_executor.control']);
+            result.addTypes([type]);
+            result.addTypes([new _.Type('!tf_executor.control')]);
         }
         parser.parseOptionalAttrDict(result.attributes);
         return true;
@@ -19615,9 +20780,10 @@ _.TFExecutorDialect = class extends _.Dialect {
                 const [block] = region.blocks;
                 if (block.operations && block.operations.length > 0) {
                     const lastOp = block.operations[block.operations.length - 1];
-                    if (lastOp.name === 'tf_executor.fetch' && lastOp.operands) {
+                    if (lastOp.name.getStringRef() === 'tf_executor.fetch' && lastOp.operands) {
                         for (const operand of lastOp.operands) {
-                            if (operand.type && operand.type !== '!tf_executor.control') {
+                            const typeStr = operand.type ? operand.type.toString() : '';
+                            if (operand.type && typeStr !== '!tf_executor.control') {
                                 result.addTypes([operand.type]);
                             }
                         }
@@ -19638,13 +20804,31 @@ _.TFExecutorDialect = class extends _.Dialect {
                 parser.resolveOperand(operand, null, result.operands);
             }
         }
+        const region = result.addRegion();
         if (parser.accept('id', 'wraps')) {
             const wrappedOp = parser.parseGenericOperation();
             result.addAttribute('wrappedOp', wrappedOp);
+            // For wraps form, create yield from wrapped op's results
+            for (const opResult of wrappedOp.results) {
+                result.addTypes([opResult.type]);
+            }
         } else if (parser.match('{')) {
-            const region = result.addRegion();
             parser.parseRegion(region);
+            // Get result types from the yield terminator
+            if (region.blocks.length > 0) {
+                const block = region.blocks[region.blocks.length - 1];
+                if (block.operations.length > 0) {
+                    const terminator = block.operations[block.operations.length - 1];
+                    if (terminator.name.getStringRef() === 'tf_executor.yield') {
+                        for (const operand of terminator.operands) {
+                            result.addTypes([operand.type]);
+                        }
+                    }
+                }
+            }
         }
+        // Add control type as final result
+        result.addTypes([new _.Type('!tf_executor.control')]);
         parser.parseOptionalAttrDict(result.attributes);
         return true;
     }
@@ -19679,11 +20863,8 @@ _.CoreRTDialect = class extends _.Dialect {
     }
 
     parseOperation(parser, result) {
-        const opInfo = result.name.getRegisteredInfo();
-        if (!opInfo) {
-            return false;
-        }
         if (result.op === 'corert.executeop' || result.op === 'corert.executeop.seq') {
+            const isSeq = result.op === 'corert.executeop.seq';
             const opHandlerOperands = parser.parseOperandList('paren');
             for (const operand of opHandlerOperands) {
                 parser.resolveOperand(operand, null, result.operands);
@@ -19697,9 +20878,23 @@ _.CoreRTDialect = class extends _.Dialect {
             if (parser.match('{')) {
                 parser.parseAttributeDict(result.attributes);
             }
+            // Parse optional second attr-dict for func attrs
+            if (parser.match('{')) {
+                const funcAttrs = new Map();
+                parser.parseAttributeDict(funcAttrs);
+                result.addAttribute('op_func_attrs', Object.fromEntries(funcAttrs));
+            }
             if (parser.parseOptionalColon()) {
-                const resultCount = parser.expect();
-                result.addAttribute('result_count', parseInt(resultCount, 10));
+                const resultCount = parseInt(parser.expect('int'), 10);
+                if (isSeq) {
+                    result.addTypes([new _.Type('!tfrt.chain')]);
+                }
+                const tensorHandleType = new _.Type('!corert.tensorhandle');
+                for (let i = 0; i < resultCount; i++) {
+                    result.addTypes([tensorHandleType]);
+                }
+            } else if (isSeq) {
+                result.addTypes([new _.Type('!tfrt.chain')]);
             }
             return true;
         }
@@ -19713,12 +20908,12 @@ _.TFRTDialect = class extends _.Dialect {
         super(operations, 'tfrt');
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (!typeName) {
             return null;
         }
-        let type = `!${dialectName}.${typeName}`;
+        let type = `!${dialect}.${typeName}`;
         const simpleTypes = ['chain', 'string', 'dist_context', 'device', 'tensor_type'];
         if (simpleTypes.includes(typeName)) {
             return new _.Type(type);
@@ -19753,10 +20948,10 @@ _.TFRTDialect = class extends _.Dialect {
             if (parser.match('{')) {
                 parser.parseAttributeDict(result.attributes);
             }
-            // Resolve operands from scope (no explicit types)
             for (const unresolved of unresolvedOperands) {
                 parser.resolveOperand(unresolved, null, result.operands);
             }
+            this.inferResultTypes(result, new Map());
             return true;
         }
         if (result.op === 'tfrt.call') {
@@ -19790,16 +20985,17 @@ _.TFRTDialect = class extends _.Dialect {
             return true;
         }
         if (result.op === 'tfrt.repeat.i32') {
-            if (parser.match('%')) {
-                const unresolvedOperands = parser.parseOperandList();
-                for (const operand of unresolvedOperands) {
-                    parser.resolveOperand(operand, null, result.operands);
-                }
+            const unresolvedOperands = parser.parseOperandList();
+            if (parser.accept('id', 'attributes')) {
+                parser.parseOptionalAttrDict(result.attributes);
             }
-            if (parser.parseOptionalColon()) {
-                while (!parser.match('{') && !parser.match('eof')) {
-                    parser.expect();
-                }
+            const types = parser.parseOptionalColonTypeList();
+            result.addTypes(types);
+            if (unresolvedOperands.length > 0) {
+                const i32Type = new _.IntegerType('i32');
+                parser.resolveOperand(unresolvedOperands[0], i32Type, result.operands);
+                const loopOperands = unresolvedOperands.slice(1);
+                parser.resolveOperands(loopOperands, types, result.operands);
             }
             if (parser.match('{')) {
                 const region = result.addRegion();
@@ -19855,12 +21051,13 @@ _.TFRTDialect = class extends _.Dialect {
             }
             const types = parser.parseOptionalColonTypeList();
             // Resolve fixed operands with i32 type
-            parser.resolveOperand(startUnresolved, 'i32', result.operands);
-            parser.resolveOperand(endUnresolved, 'i32', result.operands);
-            parser.resolveOperand(blockSizeUnresolved, 'i32', result.operands);
+            const i32Type = new _.IntegerType('i32');
+            parser.resolveOperand(startUnresolved, i32Type, result.operands);
+            parser.resolveOperand(endUnresolved, i32Type, result.operands);
+            parser.resolveOperand(blockSizeUnresolved, i32Type, result.operands);
             // Resolve additional operands with parsed types
             parser.resolveOperands(additionalArgs, types, result.operands);
-            result.addTypes(['!tfrt.chain']);
+            result.addTypes([new _.Type('!tfrt.chain')]);
             if (parser.match('{')) {
                 const region = result.addRegion();
                 parser.parseRegion(region);
@@ -19877,11 +21074,12 @@ _.TFRTDialect = class extends _.Dialect {
             result.addAttribute('callee', callee);
             const additionalArgs = parser.parseOperandList('paren');
             const types = parser.parseOptionalColonTypeList();
-            parser.resolveOperand(startUnresolved, 'i32', result.operands);
-            parser.resolveOperand(endUnresolved, 'i32', result.operands);
-            parser.resolveOperand(blockSizeUnresolved, 'i32', result.operands);
+            const i32Type = new _.IntegerType('i32');
+            parser.resolveOperand(startUnresolved, i32Type, result.operands);
+            parser.resolveOperand(endUnresolved, i32Type, result.operands);
+            parser.resolveOperand(blockSizeUnresolved, i32Type, result.operands);
             parser.resolveOperands(additionalArgs, types, result.operands);
-            result.addTypes(['!tfrt.chain']);
+            result.addTypes([new _.Type('!tfrt.chain')]);
             return true;
         }
         if (result.op === 'tfrt.while') {
@@ -19909,16 +21107,14 @@ _.TFRTDialect = class extends _.Dialect {
                 result.addAttribute('parallel_iterations', parseInt(parallelIterations, 10));
                 parser.parseRParen();
             }
-            // Parse : (types) -> (types)
             parser.parseColon();
             const inputTypes = parser.parseTypeListParens();
             parser.expect('->');
             const resultTypes = parser.parseTypeListParens();
-            // Resolve operands at end with parsed types
-            parser.resolveOperand(condUnresolved, 'i1', result.operands);
+            parser.resolveOperand(condUnresolved, new _.IntegerType('i1'), result.operands);
             parser.resolveOperands(argsUnresolved, inputTypes, result.operands);
             for (const resultType of resultTypes) {
-                result.addTypes([resultType.toString()]);
+                result.addTypes([resultType]);
             }
             return true;
         }
@@ -19958,7 +21154,7 @@ _.TFRTFallbackAsyncDialect = class extends _.Dialect {
             if (parser.parseOptionalColon()) {
                 const resultCount = parseInt(parser.expect(), 10);
                 for (let i = 0; i < resultCount; i++) {
-                    result.addTypes(['!tfrt_fallback.tf_tensor']);
+                    result.addTypes([new _.Type('!tfrt_fallback.tf_tensor')]);
                 }
             }
             return true;
@@ -20009,9 +21205,19 @@ _.TFRTFallbackAsyncDialect = class extends _.Dialect {
                     parser.parseRParen();
                     result.addAttribute('num_args', parseInt(numArgs, 10));
                 }
+                // createop always returns !tfrt.chain
+                result.addTypes([new _.Type('!tfrt.chain')]);
             } else if (parser.parseOptionalColon()) {
-                const resultCount = parser.expect();
-                result.addAttribute('result_count', parseInt(resultCount, 10));
+                const resultCount = parseInt(parser.expect(), 10);
+                result.addAttribute('result_count', resultCount);
+                if (hasChain) {
+                    result.addTypes([new _.Type('!tfrt.chain')]);
+                }
+                for (let i = 0; i < resultCount; i++) {
+                    result.addTypes([new _.Type('!tfrt_fallback.tf_tensor')]);
+                }
+            } else if (hasChain) {
+                result.addTypes([new _.Type('!tfrt.chain')]);
             }
             return true;
         }
@@ -20080,7 +21286,6 @@ _.PXADialect = class extends _.Dialect {
                     valType = parser.parseType();
                 }
             }
-            // Resolve operands with their types
             parser.resolveOperand(unresolvedVal, valType, result.operands);
             parser.resolveOperand(unresolvedMemref, memrefType, result.operands);
             return true;
@@ -20095,6 +21300,10 @@ _.PXADialect = class extends _.Dialect {
                 if (result.op === 'pxa.vector_load' && parser.parseOptionalComma()) {
                     const vectorType = parser.parseType();
                     result.addTypes([vectorType]);
+                } else if (result.op === 'pxa.load' && memrefType) {
+                    // Result type is element type of memref
+                    const elementType = memrefType.elementType || memrefType;
+                    result.addTypes([elementType]);
                 }
             }
             parser.resolveOperand(unresolvedMemref, memrefType, result.operands);
@@ -20159,7 +21368,6 @@ _.PXADialect = class extends _.Dialect {
                     }
                 }
             } else {
-                // No type info - resolve from scope
                 for (const unresolved of unresolvedOperands) {
                     parser.resolveOperand(unresolved, null, result.operands);
                 }
@@ -20214,12 +21422,12 @@ _.SdfgDialect = class extends _.Dialect {
         super(operations, 'sdfg');
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (!typeName) {
             return null;
         }
-        let type = `!${dialectName}.${typeName}`;
+        let type = `!${dialect}.${typeName}`;
         if (typeName === 'stream' && parser.match('_')) {
             parser.expect('_');
             const suffix = parser.expect('id');
@@ -20365,7 +21573,6 @@ _.SdfgDialect = class extends _.Dialect {
                 allocType = parser.parseType();
                 result.addTypes([allocType]);
             }
-            // Resolve operands (these are likely dimension/size operands with index type)
             const indexType = new _.IndexType();
             parser.resolveOperands(unresolvedOperands, unresolvedOperands.map(() => indexType), result.operands);
             return true;
@@ -20602,6 +21809,16 @@ _.SdfgDialect = class extends _.Dialect {
                     const resultType = parser.parseType();
                     result.addTypes([resultType]);
                 }
+            } else if (unresolvedOperand) {
+                // No explicit type - try to resolve operand and infer type from its definition
+                parser.resolveOperand(unresolvedOperand, null, result.operands);
+                // If operand was resolved with a type, use it as result type
+                if (result.operands.length > 0 && result.operands[0].type) {
+                    result.addTypes([result.operands[0].type]);
+                } else {
+                    // Fallback: use a generic memref type
+                    result.addTypes([new _.Type('memref<*xf32>')]);
+                }
             }
             return true;
         }
@@ -20742,8 +21959,7 @@ _.TFLDialect = class extends _.Dialect {
         const opKind = result.op.substring('tfl.'.length);
         if (opKind === 'control_node') {
             if (parser.parseOptionalLParen()) {
-                const unresolvedOperands = [];
-                parser.parseOptionalSSAUseList(unresolvedOperands);
+                const unresolvedOperands = parser.parseOperandList('none');
                 parser.parseRParen();
                 // control_node operands don't have types parsed inline
                 parser.resolveOperands(unresolvedOperands, unresolvedOperands.map(() => null), result.operands);
@@ -20753,9 +21969,23 @@ _.TFLDialect = class extends _.Dialect {
                 const innerOp = parser.parseGenericOperation();
                 region.blocks[0].operations.push(innerOp);
                 result.regions.push(region);
+                // Result types are inferred from inner op results + control type
+                for (const opResult of innerOp.results) {
+                    result.addTypes([opResult.type]);
+                }
+                result.addTypes([new _.Type('!tfl.control')]);
             } else if (parser.match('{')) {
                 const region = result.addRegion();
                 parser.parseRegion(region);
+                // Result types from yield terminator + control type
+                const block = region.blocks[region.blocks.length - 1];
+                const yieldOp = block.operations[block.operations.length - 1];
+                if (yieldOp && yieldOp.operands) {
+                    for (const operand of yieldOp.operands) {
+                        result.addTypes([operand.type]);
+                    }
+                }
+                result.addTypes([new _.Type('!tfl.control')]);
             }
             parser.parseOptionalAttrDict(result.attributes);
             return true;
@@ -20764,8 +21994,7 @@ _.TFLDialect = class extends _.Dialect {
             // Or: (operands) <properties> : fn-type (generic form)
             if (parser.match('(')) {
                 parser.parseLParen();
-                const unresolvedOperands = [];
-                parser.parseOptionalSSAUseList(unresolvedOperands);
+                const unresolvedOperands = parser.parseOperandList('none');
                 parser.parseRParen();
                 if (parser.parseOptionalLess()) {
                     result.propertiesAttr = parser.parseAttribute();
@@ -20776,13 +22005,12 @@ _.TFLDialect = class extends _.Dialect {
                     const fnType = parser.parseType();
                     if (fnType instanceof _.FunctionType) {
                         parser.resolveOperands(unresolvedOperands, fnType.inputs, result.operands);
-                        result.addTypes(fnType.results.map((r) => r.toString()));
+                        result.addTypes(fnType.results);
                     } else {
                         parser.resolveOperands(unresolvedOperands, unresolvedOperands.map(() => fnType), result.operands);
                         result.addTypes([fnType]);
                     }
                 } else {
-                    // No types - resolve with null
                     parser.resolveOperands(unresolvedOperands, unresolvedOperands.map(() => null), result.operands);
                 }
                 return true;
@@ -20810,12 +22038,12 @@ _.TFDialect = class extends _.Dialect {
         super(operations, 'tf');
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (!typeName) {
             return null;
         }
-        let type = `!${dialectName}.${typeName}`;
+        let type = `!${dialect}.${typeName}`;
         if (typeName === 'resource' || typeName === 'variant') {
             if (parser.match('<')) {
                 const content = parser.skip('<');
@@ -20846,12 +22074,12 @@ _.TFTypeDialect = class extends _.Dialect {
         ]);
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (!typeName) {
             return null;
         }
-        let type = `!${dialectName}.${typeName}`;
+        let type = `!${dialect}.${typeName}`;
         // Handle parametrized types like resource<>, variant<>, resource_handle<>
         if (typeName === 'resource' || typeName === 'variant' || typeName === 'resource_handle') {
             if (parser.parseOptionalLess()) {
@@ -20951,7 +22179,6 @@ _.TransformDialect = class extends _.Dialect {
             parser.resolveOperands(unresolvedOperands, types, op.operands);
             parser.parseOptionalRParen();
         } else {
-            // No types specified, resolve with null types
             for (const unresolved of unresolvedOperands) {
                 parser.resolveOperand(unresolved, null, op.operands);
             }
@@ -20994,12 +22221,12 @@ _.TransformDialect = class extends _.Dialect {
         op.addAttribute(dimsAttr, dims);
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (!typeName) {
             return null;
         }
-        let type = `!${dialectName}.${typeName}`;
+        let type = `!${dialect}.${typeName}`;
         if (typeName === 'any' && parser.match('_')) {
             parser.expect('_');
             const suffix = parser.expect('id');
@@ -21118,34 +22345,28 @@ _.TransformDialect = class extends _.Dialect {
         }
     }
 
-    parseContinuousTileSizeTypes(parser, result) {
+    parseContinuousTileSizeTypes(parser, result, targetTypes, tileSizesTypes, chunkSizesTypes) {
         const funcType = parser.parseType();
-        if (funcType && funcType.value) {
-            const match = funcType.value.match(/^\((.*?)\)\s*->\s*(.+)$/);
-            if (match) {
-                const [, inputType, resultType] = match;
-                if (result.operands.length > 0) {
-                    result.operands[0].type = new _.Type(inputType);
-                }
-                result.addTypes([new _.Type(resultType)]);
-                result.addTypes([new _.Type(resultType)]);
+        if (funcType instanceof _.FunctionType) {
+            if (funcType.inputs.length !== 1 || funcType.results.length !== 1) {
+                throw new mlir.Error(`expects a trailing functional type with one argument and one result`);
             }
+            targetTypes.push(funcType.inputs[0]);
+            tileSizesTypes.push(funcType.results[0]);
+            chunkSizesTypes.push(funcType.results[0]);
         }
     }
 
-    parseMultitileSizesTypes(parser, result) {
+    parseMultitileSizesTypes(parser, result, targetTypes, lowSizeTypes, highSizeTypes, splitPointTypes) {
         const funcType = parser.parseType();
-        if (funcType && funcType.value) {
-            const match = funcType.value.match(/^\((.*?)\)\s*->\s*(.+)$/);
-            if (match) {
-                const [, inputType, resultType] = match;
-                if (result.operands.length > 0) {
-                    result.operands[0].type = new _.Type(inputType);
-                }
-                result.addTypes([new _.Type(resultType)]);
-                result.addTypes([new _.Type(resultType)]);
-                result.addTypes([new _.Type(resultType)]);
+        if (funcType instanceof _.FunctionType) {
+            if (funcType.inputs.length !== 1 || funcType.results.length !== 1) {
+                throw new mlir.Error(`expects a trailing functional type with one argument and one result`);
             }
+            targetTypes.push(funcType.inputs[0]);
+            lowSizeTypes.push(funcType.results[0]);
+            highSizeTypes.push(funcType.results[0]);
+            splitPointTypes.push(funcType.results[0]);
         }
     }
 
@@ -21253,7 +22474,7 @@ _.TestDialect = class extends _.Dialect {
             parser.expect('->');
             const outputTypes = parser.parseFunctionResultTypes();
             for (const t of outputTypes) {
-                result.addTypes([t.toString()]);
+                result.addTypes([t]);
             }
             parser.expect('id', 'then');
             const thenRegion = {};
@@ -21388,7 +22609,7 @@ _.TestDialect = class extends _.Dialect {
                 }
                 if (fnType && fnType.results) {
                     for (let i = 0; i < fnType.results.length; i++) {
-                        result.addTypes([fnType.results[i].toString()]);
+                        result.addTypes([fnType.results[i]]);
                     }
                 }
                 parser.parseLocation();
@@ -21404,7 +22625,7 @@ _.TestDialect = class extends _.Dialect {
                 }
                 if (fnType && fnType.results) {
                     for (let i = 0; i < fnType.results.length; i++) {
-                        result.addTypes([fnType.results[i].toString()]);
+                        result.addTypes([fnType.results[i]]);
                     }
                 }
             }
@@ -21415,13 +22636,30 @@ _.TestDialect = class extends _.Dialect {
             const indexType = new _.IndexType();
             parser.resolveOperand(operand, indexType, result.operands);
             const region = result.addRegion();
-            parser.parseRegion(region, [{ value: operand.toString(), type: 'index' }]);
+            parser.parseRegion(region, [{ value: operand.toString(), type: new _.IndexType() }]);
             return true;
         }
         if (result.op === 'test.string_attr_pretty_name') {
+            // Add result types based on number of SSA results (ref impl line 549-550)
+            const numResults = parser.getNumResults();
+            for (let i = 0; i < numResults; i++) {
+                result.addTypes([new _.IntegerType('i32')]);
+            }
+            // Parse optional attribute dictionary (ref impl line 552-553)
             parser.parseOptionalAttrDictWithKeyword(result.attributes);
-            for (let i = 0; i < result.types.length; i++) {
-                result.types[i] = 'i32';
+            // If no 'names' attribute exists and there are results, infer from SSA names (ref impl line 555-579)
+            if (!result.attributes.has('names') && numResults > 0) {
+                const names = [];
+                for (let i = 0; i < numResults; i++) {
+                    const resultName = parser.getResultName(i);
+                    // Only use names that don't start with a digit (ref impl line 572)
+                    if (resultName && resultName.length > 0 && !/^\d/.test(resultName)) {
+                        names.push(new _.StringAttr(resultName));
+                    } else {
+                        names.push(new _.StringAttr(''));
+                    }
+                }
+                result.attributes.set('names', new _.ArrayAttr(names));
             }
             return true;
         }
@@ -21431,7 +22669,7 @@ _.TestDialect = class extends _.Dialect {
             parser.parseColon();
             const argType = parser.parseType();
             const region = result.addRegion();
-            const arg = { value: argName, type: argType.toString() };
+            const arg = { value: argName, type: argType };
             parser.parseRegion(region, [arg]);
             return true;
         }
@@ -21620,12 +22858,12 @@ _.TestDialect = class extends _.Dialect {
         const type = parser.parseType();
         // Assign type to first operand/result if available
         if (result.operands.length > 0) {
-            result.operands[0].type = type.toString();
+            result.operands[0].type = type;
         }
         if (parser.parseOptionalComma()) {
             const optType = parser.parseType();
             if (result.operands.length > 1) {
-                result.operands[1].type = optType.toString();
+                result.operands[1].type = optType;
             }
         }
         parser.expect('->');
@@ -21634,7 +22872,7 @@ _.TestDialect = class extends _.Dialect {
         while (!parser.match(')')) {
             const varType = parser.parseType();
             if (result.operands.length > idx) {
-                result.operands[idx].type = varType.toString();
+                result.operands[idx].type = varType;
             }
             idx++;
             if (!parser.parseOptionalComma()) {
@@ -21751,23 +22989,105 @@ _.TestDialect = class extends _.Dialect {
             op.addAttribute(propName, second);
         }
     }
+
+    inferResultTypes(op, vars) {
+        if (op.op === 'test.format_infer_type' || op.op === 'test.format_infer_type2') {
+            op.addTypes([new _.IntegerType('i16')]);
+            return;
+        }
+        if (op.op === 'test.format_types_match_attr') {
+            const valueAttr = op.attributes.get('value');
+            if (valueAttr && valueAttr.type) {
+                op.addTypes([valueAttr.type]);
+                return;
+            }
+        }
+        if (op.op === 'test.format_infer_type_all_operands_and_types' ||
+            op.op === 'test.format_infer_type_all_types_one_operand' ||
+            op.op === 'test.format_infer_type_all_types_two_operands' ||
+            op.op === 'test.format_infer_type_all_types' ||
+            op.op === 'test.format_infer_type_variadic_operands') {
+            for (const operand of op.operands) {
+                if (operand.type) {
+                    op.addTypes([operand.type]);
+                }
+            }
+            return;
+        }
+        if (op.op === 'test.format_infer_type_regions') {
+            const region = op.regions[0];
+            const block = region?.blocks?.[0];
+            if (block?.arguments) {
+                for (const arg of block.arguments) {
+                    if (arg.type) {
+                        op.addTypes([arg.type]);
+                    }
+                }
+            }
+            return;
+        }
+        if (op.op === 'test.with_properties_and_inferred_type') {
+            const lhsAttr = op.attributes.get('lhs');
+            const rhsAttr = op.getAttr('rhs');
+            const lhs = lhsAttr && lhsAttr.value !== undefined ? lhsAttr.value : (lhsAttr || 0);
+            const rhs = rhsAttr !== undefined && rhsAttr !== null ? rhsAttr : 0;
+            const width = (typeof lhs === 'number' ? lhs : 0) + (typeof rhs === 'number' ? rhs : 0);
+            op.addTypes([new _.IntegerType(`i${width}`)]);
+            return;
+        }
+        super.inferResultTypes(op, vars);
+    }
 };
 
-_.TritonDialect = class extends _.Dialect {
+_.triton = {};
+
+_.triton.PointerType = class extends _.Type {
+
+    constructor(pointeeType, addressSpace) {
+        super(null);
+        this.pointeeType = pointeeType;
+        this.addressSpace = addressSpace || 1;
+    }
+
+    static parse(parser) {
+        parser.expect('<');
+        const pointeeType = parser.parseType();
+        let addressSpace = 1;
+        if (parser.accept(',')) {
+            addressSpace = parseInt(parser.expect('int'), 10);
+        }
+        parser.expect('>');
+        return new _.triton.PointerType(pointeeType, addressSpace);
+    }
+
+    toString() {
+        const pointeeStr = this.pointeeType?.toString ? this.pointeeType.toString() : this.pointeeType;
+        if (this.addressSpace && this.addressSpace !== 1) {
+            return `!tt.ptr<${pointeeStr}, ${this.addressSpace}>`;
+        }
+        return `!tt.ptr<${pointeeStr}>`;
+    }
+};
+
+_.triton.TritonDialect = class extends _.Dialect {
 
     constructor(operations) {
         super(operations, 'tt');
-        this.registerCustomType('TT_Ptr', this.parsePtr.bind(this));
+        this.registerCustomType('TT_Ptr', (parser) => _.triton.PointerType.parse(parser));
         this.registerCustomType('TT_TensorDescType', this.parseTensorDescType.bind(this));
-        this.registerCustomType('TT_TensorPtr', this.parseTensorPtr.bind(this));
+        this.registerCustomType('TT_TensorPtr', (parser) => _.triton.PointerType.parse(parser));
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (!typeName) {
             return null;
         }
-        let type = `!${dialectName}.${typeName}`;
+        // Handle ptr type specifically to properly parse pointee type
+        if (typeName === 'ptr' && parser.match('<')) {
+            return _.triton.PointerType.parse(parser);
+        }
+        let type = `!${dialect}.${typeName}`;
         if (parser.match('<')) {
             const content = parser.skip('<');
             type += content;
@@ -21783,22 +23103,6 @@ _.TritonDialect = class extends _.Dialect {
         return super.parseOperation(parser, result);
     }
 
-    parseTensorPtr(parser) {
-        if (parser.match('<')) {
-            const content = parser.skip('<');
-            return new _.Type(`!tt.ptr${content}`);
-        }
-        return null;
-    }
-
-    parsePtr(parser) {
-        if (parser.match('<')) {
-            const content = parser.skip('<');
-            return new _.Type(`!tt.ptr${content}`);
-        }
-        return null;
-    }
-
     parseTensorDescType(parser) {
         if (parser.match('<')) {
             const content = parser.skip('<');
@@ -21806,23 +23110,39 @@ _.TritonDialect = class extends _.Dialect {
         }
         return null;
     }
+
+    inferResultTypes(op, vars) {
+        if (op.op === 'tt.load' && op.operands.length > 0) {
+            const ptrType = op.operands[0].type;
+            if (ptrType instanceof _.triton.PointerType) {
+                op.addTypes([ptrType.pointeeType]);
+            } else if (ptrType instanceof _.RankedTensorType) {
+                const elementType = ptrType.elementType;
+                if (elementType instanceof _.triton.PointerType) {
+                    const pointeeType = elementType.pointeeType;
+                    op.addTypes([new _.RankedTensorType(ptrType.shape, pointeeType, ptrType.encoding)]);
+                    return;
+                }
+            }
+        }
+        if (op.op === 'tt.unsplat') {
+            const srcType = op.operands[0]?.type;
+            if (srcType instanceof _.RankedTensorType) {
+                op.addTypes([srcType.elementType]);
+                return;
+            }
+        }
+        super.inferResultTypes(op, vars);
+    }
 };
 
-_.TritonGPUDialect = class extends _.Dialect {
+_.triton.gpu = {};
+
+_.triton.gpu.TritonGPUDialect = class extends _.Dialect {
 
     constructor(operations) {
         super(operations, 'ttg');
         this.registerCustomType('TTG_MemDescType', this.parseMemDescType.bind(this));
-    }
-
-    parseMemDescType(parser) {
-        // Handle shorthand MemDescType notation: <dims x elementType, attributes...>
-        // Full notation would be: !ttg.memdesc<dims x elementType, attributes...>
-        if (!parser.match('<')) {
-            return null;
-        }
-        const content = parser.skip('<');
-        return new _.Type(`!ttg.memdesc<${content}>`);
     }
 
     parseOperation(parser, result) {
@@ -21864,29 +23184,50 @@ _.TritonGPUDialect = class extends _.Dialect {
             if (fnType instanceof _.FunctionType) {
                 result.addAttribute('function_type', new _.TypeAttrOf(fnType));
                 parser.resolveOperands(unresolvedOperands, fnType.inputs, result.operands);
+                result.addTypes(fnType.results);
             } else {
                 result.addAttribute('function_type', new _.TypeAttrOf(new _.FunctionType([], [fnType])));
                 parser.resolveOperands(unresolvedOperands, unresolvedOperands.map(() => null), result.operands);
+                result.addTypes([fnType]);
             }
             if (partitionNumWarps.length > 0) {
                 result.addAttribute('partitionNumWarps', { type: 'array', element_type: 'i32', value: partitionNumWarps });
             }
             return true;
         }
+        if (result.op === 'ttg.barrier') {
+            const flags = [];
+            flags.push(parser.expect('id'));
+            while (parser.parseOptionalVerticalBar()) {
+                flags.push(parser.expect('id'));
+            }
+            result.addAttribute('addrSpace', new _.TypedAttr(flags.join('|')));
+            return true;
+        }
         return super.parseOperation(parser, result);
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (!typeName) {
             return null;
         }
-        let type = `!${dialectName}.${typeName}`;
+        let type = `!${dialect}.${typeName}`;
         if (parser.match('<')) {
             const content = parser.skip('<');
             type += content;
         }
         return new _.Type(type);
+    }
+
+    parseMemDescType(parser) {
+        // Handle shorthand MemDescType notation: <dims x elementType, attributes...>
+        // Full notation would be: !ttg.memdesc<dims x elementType, attributes...>
+        if (!parser.match('<')) {
+            return null;
+        }
+        const content = parser.skip('<');
+        return new _.Type(`!ttg.memdesc<${content}>`);
     }
 };
 
@@ -21951,17 +23292,17 @@ _.TritonNvidiaGPUDialect = class extends _.Dialect {
         }
     }
 
-    parseType(parser, dialectName) {
-        const typeName = parser.parseOptionalKeyword();
-        if (!typeName) {
-            return null;
+    parseType(parser, dialect) {
+        const mnemonic = parser.parseOptionalKeyword();
+        if (mnemonic) {
+            let type = `!${dialect}.${mnemonic}`;
+            if (parser.match('<')) {
+                const content = parser.skip('<');
+                type += content;
+            }
+            return new _.Type(type);
         }
-        let type = `!${dialectName}.${typeName}`;
-        if (parser.match('<')) {
-            const content = parser.skip('<');
-            type += content;
-        }
-        return new _.Type(type);
+        return null;
     }
 };
 
@@ -21974,12 +23315,12 @@ _.TritonAMDGPUDialect = class extends _.Dialect {
         this.registerCustomType('TTG_MemDescType', 'ttg.memdesc');
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (!typeName) {
             return null;
         }
-        let type = `!${dialectName}.${typeName}`;
+        let type = `!${dialect}.${typeName}`;
         if (parser.match('<')) {
             const content = parser.skip('<');
             type += content;
@@ -22001,12 +23342,12 @@ _.MichelsonDialect = class extends _.Dialect {
         super(operations, 'michelson');
     }
 
-    parseType(parser, dialectName) {
+    parseType(parser, dialect) {
         const typeName = parser.parseOptionalKeyword();
         if (!typeName) {
             return null;
         }
-        let type = `!${dialectName}.${typeName}`;
+        let type = `!${dialect}.${typeName}`;
         if ((typeName === 'big' || typeName === 'chain' || typeName === 'key') && parser.match('_')) {
             parser.expect('_');
             const suffix = parser.expect('id');
@@ -22035,12 +23376,23 @@ _.PlanDialect = class extends _.Dialect {
         this.registerCustomDirective('WithValuesTypes', this.parseWithValuesTypes.bind(this));
     }
 
-    parseWithValuesTypes(parser, op /*, args */) {
+    parseWithValuesTypes(parser, op, elementsRef, resultTypes, elementsTypes) {
         const resultType = parser.parseType();
+        // Push to resultTypes so inferResultTypes finds it
+        resultTypes.push(resultType);
+        // Add to op.types as before
         if (op.types.length === 0) {
             op.addTypes([resultType]);
         } else {
             op.types[0] = resultType;
+        }
+        // Derive element types from tensor's element type (matching C++ getElementTypeOrSelf)
+        const elementType = resultType.elementType || resultType;
+        // Populate element types for each element operand
+        if (elementsRef && elementsRef.length > 0) {
+            for (let i = 0; i < elementsRef.length; i++) {
+                elementsTypes.push(elementType);
+            }
         }
     }
 };
@@ -22052,7 +23404,7 @@ _.KernelDialect = class extends _.Dialect {
         this.registerCustomDirective('KernelFunctionalType', this.parseKernelFunctionalType.bind(this));
     }
 
-    parseKernelFunctionalType(parser /*, op, args */) {
+    parseKernelFunctionalType(parser, op /*, args */) {
         parser.parseLParen();
         if (!parser.match(')')) {
             do {
@@ -22061,16 +23413,34 @@ _.KernelDialect = class extends _.Dialect {
         }
         parser.parseRParen();
         parser.expect('->');
+        const resultTypes = [];
         if (parser.parseOptionalLParen()) {
             if (!parser.match(')')) {
                 do {
-                    parser.parseType();
+                    resultTypes.push(parser.parseType());
                 } while (parser.parseOptionalComma());
             }
             parser.parseRParen();
         } else {
-            parser.parseType();
+            resultTypes.push(parser.parseType());
         }
+        if (resultTypes.length > 0) {
+            op.addTypes(resultTypes);
+        }
+    }
+
+    inferResultTypes(op, vars) {
+        // kernel.combiner: result types are the first half of the input types
+        if (op.op === 'kernel.combiner') {
+            const inputsEntry = vars.get('inputs');
+            if (inputsEntry?.types?.length > 0) {
+                const numPairs = Math.floor(inputsEntry.types.length / 2);
+                const resultTypes = inputsEntry.types.slice(0, numPairs);
+                op.addTypes(resultTypes);
+                return;
+            }
+        }
+        super.inferResultTypes(op, vars);
     }
 };
 
@@ -22192,7 +23562,22 @@ _.TensorRTDialect = class extends _.Dialect {
     }
 };
 
-_.ExecutorDialect = class extends _.Dialect {
+_.executor = {};
+
+_.executor.TableType = class extends _.Type {
+
+    constructor(body) {
+        super(null);
+        this.body = body;
+    }
+
+    toString() {
+        const bodyStr = this.body.map((t) => t.toString()).join(', ');
+        return `!executor.table<${bodyStr}>`;
+    }
+};
+
+_.executor.ExecutorDialect = class extends _.Dialect {
 
     constructor(operations) {
         super(operations, 'executor');
@@ -22208,10 +23593,61 @@ _.ExecutorDialect = class extends _.Dialect {
         return super.parseOperation(parser, result);
     }
 
+    inferResultTypes(op, vars) {
+        if (op.op === 'executor.table.get') {
+            // ExtractTableValueOp::inferReturnTypes
+            const tableType = op.operands[0]?.type;
+            const index = op.attributes.get('index');
+            if (tableType instanceof _.executor.TableType && index !== undefined) {
+                const idx = typeof index === 'number' ? index : parseInt(index, 10);
+                if (idx >= 0 && idx < tableType.body.length) {
+                    op.addTypes([tableType.body[idx]]);
+                    return;
+                }
+            }
+        }
+        super.inferResultTypes(op, vars);
+    }
+
+    parseType(parser, dialect) {
+        const typeName = parser.parseOptionalKeyword();
+        if (!typeName) {
+            return null;
+        }
+        if (typeName === 'table') {
+            if (parser.match('<')) {
+                parser.expect('<');
+                const body = [];
+                if (!parser.match('>')) {
+                    do {
+                        const elementType = parser.parseType();
+                        body.push(elementType);
+                    } while (parser.parseOptionalComma());
+                }
+                parser.expect('>');
+                return new _.executor.TableType(body);
+            }
+            return new _.executor.TableType([]);
+        }
+        let type = `!${dialect}.${typeName}`;
+        if (parser.match('<')) {
+            type += parser.skip('<');
+        }
+        return new _.Type(type);
+    }
+
     parseTable(parser) {
         if (parser.match('<')) {
-            const content = parser.skip('<');
-            return new _.Type(`!executor.table${content}`);
+            parser.expect('<');
+            const body = [];
+            if (!parser.match('>')) {
+                do {
+                    const elementType = parser.parseType();
+                    body.push(elementType);
+                } while (parser.parseOptionalComma());
+            }
+            parser.expect('>');
+            return new _.executor.TableType(body);
         }
         return null;
     }
@@ -22225,7 +23661,6 @@ _.ExecutorDialect = class extends _.Dialect {
                 parser.parseAttribute();
             }
         } while (parser.parseOptionalComma());
-        // Resolve operands - types will be resolved from scope
         for (const unresolved of unresolvedOperands) {
             parser.resolveOperand(unresolved, null, op.operands);
         }
@@ -22272,10 +23707,10 @@ _.TFRTTestDialect = class extends _.Dialect {
             if (parser.match('{')) {
                 parser.parseAttributeDict(result.attributes);
             }
-            // Resolve operands from scope (no explicit types)
             for (const unresolved of unresolvedOperands) {
                 parser.resolveOperand(unresolved, null, result.operands);
             }
+            this.inferResultTypes(result, new Map());
             return true;
         }
         if (result.op === 'tfrt_test.do.async') {
@@ -22333,6 +23768,7 @@ _.TFRTTestDialect = class extends _.Dialect {
                 const region = result.addRegion();
                 parser.parseRegion(region);
             }
+            result.addTypes([new _.Type('!tfrt.chain')]);
             return true;
         }
         return super.parseOperation(parser, result);
@@ -22781,7 +24217,21 @@ _.ACCDialect = class extends _.Dialect {
     }
 };
 
-_.SMTDialect = class extends _.Dialect {
+_.smt = {};
+
+_.smt.BitVectorType = class extends _.Type {
+
+    constructor(width) {
+        super(null);
+        this.width = width;
+    }
+
+    toString() {
+        return `!smt.bv<${this.width}>`;
+    }
+};
+
+_.smt.SMTDialect = class extends _.Dialect {
 
     constructor(operations) {
         super(operations, 'smt');
@@ -22789,44 +24239,72 @@ _.SMTDialect = class extends _.Dialect {
 
     parseOperation(parser, result) {
         if (result.op === 'smt.eq' || result.op === 'smt.distinct') {
-            return this.parseSameOperandTypeVariadicToBoolOp(parser, result);
+            const unresolvedOperands = parser.parseOperandList();
+            parser.parseOptionalAttrDict(result.attributes);
+            parser.parseColon();
+            const type = parser.parseType();
+            const types = unresolvedOperands.map(() => type);
+            parser.resolveOperands(unresolvedOperands, types, result.operands);
+            result.addTypes([new _.Type('!smt.bool')]);
+            return true;
         }
         if (result.op === 'smt.bv.repeat') {
-            return this.parseRepeatOp(parser, result);
+            const count = parser.parseInteger();
+            result.addAttribute('count', count);
+            parser.expect('id', 'times');
+            const unresolvedOperand = parser.parseOperand();
+            parser.parseOptionalAttrDict(result.attributes);
+            parser.parseColon();
+            const inputType = parser.parseType();
+            parser.resolveOperand(unresolvedOperand, inputType, result.operands);
+            // RepeatOp::parse - result width = input width * count
+            const inputWidth = inputType instanceof _.smt.BitVectorType ? inputType.width : 0;
+            const resultWidth = inputWidth * count;
+            result.addTypes([new _.smt.BitVectorType(resultWidth)]);
+            return true;
         }
         if (result.op === 'smt.int.constant') {
-            return this.parseIntConstantOp(parser, result);
+            const value = parser.parseInteger();
+            result.addAttribute('value', value);
+            parser.parseOptionalAttrDict(result.attributes);
+            result.addTypes([new _.Type('!smt.int')]);
+            return true;
         }
         return super.parseOperation(parser, result);
     }
 
-    parseSameOperandTypeVariadicToBoolOp(parser, result) {
-        const unresolvedOperands = parser.parseOperandList();
-        parser.parseOptionalAttrDict(result.attributes);
-        parser.parseColon();
-        const type = parser.parseType();
-        const types = unresolvedOperands.map(() => type);
-        parser.resolveOperands(unresolvedOperands, types, result.operands);
-        return true;
+    parseType(parser) {
+        const typeName = parser.parseOptionalKeyword();
+        if (typeName === 'bv' && parser.match('<')) {
+            parser.parseLess();
+            const width = parseInt(parser.expect('int'), 10);
+            parser.parseGreater();
+            return new _.smt.BitVectorType(width);
+        }
+        if (typeName) {
+            let type = `!smt.${typeName}`;
+            if (parser.match('<')) {
+                type += parser.skip('<');
+            }
+            return new _.Type(type);
+        }
+        return null;
     }
 
-    parseRepeatOp(parser, result) {
-        const count = parser.parseInteger();
-        result.addAttribute('count', count);
-        parser.expect('id', 'times');
-        const unresolvedOperand = parser.parseOperand();
-        parser.parseOptionalAttrDict(result.attributes);
-        parser.parseColon();
-        const inputType = parser.parseType();
-        parser.resolveOperand(unresolvedOperand, inputType, result.operands);
-        return true;
-    }
-
-    parseIntConstantOp(parser, result) {
-        const value = parser.parseInteger();
-        result.addAttribute('value', value);
-        parser.parseOptionalAttrDict(result.attributes);
-        return true;
+    inferResultTypes(op, vars) {
+        if (op.op === 'smt.bv.concat') {
+            // ConcatOp::inferReturnTypes - result width = lhs width + rhs width
+            if (op.operands.length >= 2) {
+                const lhsType = op.operands[0].type;
+                const rhsType = op.operands[1].type;
+                const lhsWidth = lhsType instanceof _.smt.BitVectorType ? lhsType.width : 0;
+                const rhsWidth = rhsType instanceof _.smt.BitVectorType ? rhsType.width : 0;
+                const resultWidth = lhsWidth + rhsWidth;
+                op.addTypes([new _.smt.BitVectorType(resultWidth)]);
+                return;
+            }
+        }
+        super.inferResultTypes(op, vars);
     }
 };
 
@@ -23256,49 +24734,27 @@ _.XlaDialect = class extends _.Dialect {
     }
 
     parseOperation(parser, result) {
-        // xla.apply_indexing #map (%dims)[%syms]
-        // Variants: #map (%dims)[%syms], #map (%dims), #map [%syms]
         if (result.op === 'xla.apply_indexing') {
-            // Parse the indexing map reference (e.g., #map0)
-            const map = parser.parseAttribute();
-            result.addAttribute('map', map);
-            const unresolvedDims = [];
-            const unresolvedSyms = [];
-            // Parse optional dimensions in parentheses
+            const indexingMapAttr = parser.parseAttribute();
+            result.addAttribute('indexing_map_attr', indexingMapAttr);
+            const operands = [];
             if (parser.parseOptionalLParen()) {
-                while (!parser.match(')')) {
-                    if (parser.match('%')) {
-                        unresolvedDims.push(parser.parseOperand());
-                    }
-                    if (!parser.parseOptionalComma()) {
-                        break;
-                    }
-                }
+                parser.parseOperands(operands);
                 parser.parseRParen();
             }
-            // Parse optional symbols in brackets
             if (parser.parseOptionalLSquare()) {
-                while (!parser.match(']')) {
-                    if (parser.match('%')) {
-                        unresolvedSyms.push(parser.parseOperand());
-                    }
-                    if (!parser.parseOptionalComma()) {
-                        break;
-                    }
-                }
+                parser.parseOperands(operands);
                 parser.parseRSquare();
             }
-            // The result types are inferred from the number of results (all index type)
             const indexType = new _.IndexType();
-            for (let i = 0; i < result.types.length; i++) {
-                result.types[i] = indexType;
+            for (const operand of operands) {
+                parser.resolveOperand(operand, indexType, result.operands);
             }
-            // Resolve operands with index type
-            for (const dim of unresolvedDims) {
-                parser.resolveOperand(dim, indexType, result.operands);
-            }
-            for (const sym of unresolvedSyms) {
-                parser.resolveOperand(sym, indexType, result.operands);
+            parser.parseOptionalAttrDict(result.attributes);
+            const map = indexingMapAttr.getIndexingMap().GetAffineMap();
+            const numResults = map.getNumResults();
+            for (let i = 0; i < numResults; i++) {
+                result.addTypes([indexType]);
             }
             return true;
         }
@@ -23375,22 +24831,19 @@ _.XlaDialect = class extends _.Dialect {
                     const types = parser.parseTypeListNoParens();
                     parser.parseRParen();
                     for (const t of types) {
-                        result.addTypes([t.toString()]);
+                        result.addTypes([t]);
                         resultTypes.push(t);
                     }
                 } else {
-                    // Single type without parentheses
                     const type = parser.parseType();
-                    result.addTypes([type.toString()]);
+                    result.addTypes([type]);
                     resultTypes.push(type);
                 }
             }
-            // Add iter_args to region args with their result types
             for (let i = 0; i < iterArgNames.length; i++) {
                 const argType = resultTypes[i] || null;
                 regionArgs.push({ name: iterArgNames[i], type: argType });
             }
-            // Resolve operands
             for (const dim of unresolvedDims) {
                 parser.resolveOperand(dim, indexType, result.operands);
             }
@@ -23398,16 +24851,22 @@ _.XlaDialect = class extends _.Dialect {
                 const initType = resultTypes[i] || null;
                 parser.resolveOperand(unresolvedInits[i], initType, result.operands);
             }
-            // Parse region body with block arguments
             if (parser.match('{')) {
                 const region = result.addRegion();
                 parser.parseRegion(region, regionArgs);
             }
-            // Parse optional attributes
             parser.parseOptionalAttrDict(result.attributes);
             return true;
         }
         return super.parseOperation(parser, result);
+    }
+
+    parseAttribute(parser, type) {
+        const keyword = parser.parseOptionalKeyword();
+        if (keyword === 'indexing_map') {
+            return _.IndexingMapAttr.parse(parser, type);
+        }
+        return null;
     }
 };
 
@@ -23450,7 +24909,6 @@ _.XlaGpuDialect = class extends _.Dialect {
                 parser.resolveOperands(unresolvedOperands, types, result.operands);
                 result.addTypes(types);
             } else {
-                // No types, resolve with null
                 for (const operand of unresolvedOperands) {
                     parser.resolveOperand(operand, null, result.operands);
                 }
@@ -23461,7 +24919,6 @@ _.XlaGpuDialect = class extends _.Dialect {
         if (result.op === 'xla_gpu.reduce') {
             const unresolvedInputs = [];
             const unresolvedInits = [];
-            // Parse inputs in parentheses
             if (parser.parseOptionalLParen()) {
                 while (!parser.match(')')) {
                     if (parser.match('%')) {
@@ -23505,10 +24962,8 @@ _.XlaGpuDialect = class extends _.Dialect {
                 parser.expect('id', 'to');
                 const outputTypes = parser.parseTypeList();
                 result.addTypes(outputTypes);
-                // Init values have output types
                 parser.resolveOperands(unresolvedInits, outputTypes, result.operands);
             } else {
-                // No types, resolve with null
                 for (const input of unresolvedInputs) {
                     parser.resolveOperand(input, null, result.operands);
                 }
@@ -23566,7 +25021,7 @@ _.TritonXlaDialect = class extends _.Dialect {
             const resultType = parser.parseType();
             // Resolve src operand with memref type (the layout type)
             parser.resolveOperand(unresolvedSrc, memrefType, result.operands);
-            result.addTypes([resultType.toString()]);
+            result.addTypes([resultType]);
             return true;
         }
         // triton_xla.insert $src into $dst as memref<shape, layout> [offsets] [sizes] [strides] : src_type
@@ -23630,6 +25085,70 @@ _.TritonXlaDialect = class extends _.Dialect {
         }
         parser.parseRSquare();
         op.addAttribute(staticName, staticValues);
+    }
+};
+
+_.EnsembleDialect = class extends _.Dialect {
+
+    constructor(operations) {
+        super(operations, 'ensemble');
+    }
+
+    parseType(parser, dialect) {
+        const typeName = parser.parseOptionalKeyword();
+        if (!typeName) {
+            return null;
+        }
+        const type = `!${dialect}.${typeName}`;
+        const simpleTypes = ['physical_qubit', 'virtual_qubit', 'cbit', 'gate', 'gate_distribution', 'connectivity_graph'];
+        if (simpleTypes.includes(typeName)) {
+            return new _.Type(type);
+        }
+        return null;
+    }
+};
+
+_.PolyDialect = class extends _.Dialect {
+
+    constructor(operations) {
+        super(operations, 'poly');
+    }
+
+    parseType(parser, dialect) {
+        const typeName = parser.parseOptionalKeyword();
+        if (!typeName) {
+            return null;
+        }
+        let type = `!${dialect}.${typeName}`;
+        // poly.poly<N> type has a degree bound parameter
+        if (typeName === 'poly' && parser.match('<')) {
+            const content = parser.skip('<');
+            type += content;
+        }
+        return new _.Type(type);
+    }
+};
+
+_.NoisyDialect = class extends _.Dialect {
+
+    constructor(operations) {
+        super(operations, 'noisy');
+    }
+
+    parseType(parser, dialect) {
+        if (parser.match('inttype')) {
+            const inttype = parser.expect('inttype');
+            return new _.Type(`!${dialect}.${inttype}`);
+        }
+        const typeName = parser.parseOptionalKeyword();
+        if (typeName) {
+            let type = `!${dialect}.${typeName}`;
+            if (parser.match('<')) {
+                type += parser.skip('<');
+            }
+            return new _.Type(type);
+        }
+        return null;
     }
 };
 

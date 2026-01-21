@@ -102,6 +102,9 @@ const schema = async () => {
         path.join(source, 'clangir', 'clang', 'include'),
         path.join(source, 'rocMLIR'),
         path.join(source, 'rocMLIR', 'mlir', 'include'),
+        path.join(source, 'ensemble-compilation', 'lib', 'Dialect', 'Ensemble'),
+        path.join(source, 'mlir-tutorial', 'lib', 'Dialect', 'Poly'),
+        path.join(source, 'mlir-tutorial', 'lib', 'Dialect', 'Noisy'),
         path.join(source, '_', 'llvm-project', 'mlir', 'include'),
         path.join(source, '_', 'mlir-hlo'),
     ];
@@ -199,6 +202,7 @@ const schema = async () => {
         'mlir/include/mlir/Dialect/SPIRV/IR/SPIRVNonUniformOps.td',
         'mlir/include/mlir/Dialect/SPIRV/IR/SPIRVPrimitiveOps.td',
         'mlir/include/mlir/Dialect/SPIRV/IR/SPIRVStructureOps.td',
+        'mlir/include/mlir/Dialect/SPIRV/IR/SPIRVTosaOps.td',
         'mlir/include/mlir/Dialect/Tensor/IR/TensorOps.td',
         'mlir/include/mlir/Dialect/Tensor/TransformOps/TensorTransformOps.td',
         'mlir/include/mlir/Dialect/Tosa/IR/TosaOps.td',
@@ -327,6 +331,9 @@ const schema = async () => {
         'xla/python/ifrt/ir/ifrt_ops.td',
         'xla/python/ifrt/ir/vifrt_ops.td',
         'xla/xla/mlir/framework/ir/xla_framework_ops.td',
+        'ensemble-compilation/lib/Dialect/Ensemble/EnsembleOps.td',
+        'mlir-tutorial/lib/Dialect/Poly/PolyOps.td',
+        'NoisyOps.td',
     ];
     const file = path.join(dirname, '..', 'source', 'mlir-metadata.json');
     const operations = new Map();
@@ -711,6 +718,23 @@ const schema = async () => {
                 }
                 return;
             }
+            // Handle !listconcat expressions (stored as bang type)
+            if (traitsArg.type === 'bang' && traitsArg.value) {
+                const bangOp = traitsArg.value.operator || traitsArg.value.op;
+                if (bangOp === 'listconcat' && traitsArg.value.args) {
+                    for (const arg of traitsArg.value.args) {
+                        extractTraitsFromList(arg);
+                    }
+                    return;
+                }
+            }
+            // Handle arrays directly (evaluated listconcat results)
+            if (Array.isArray(traitsArg)) {
+                for (const element of traitsArg) {
+                    extractTraitsFromList({ type: 'list', value: [element] });
+                }
+                return;
+            }
             if (traitsArg.type === 'list' && traitsArg.value) {
                 for (const trait of traitsArg.value) {
                     const traitName = trait.type === 'def' ? trait.value : null;
@@ -721,7 +745,10 @@ const schema = async () => {
                         if (namesOperand && namesOperand.value && namesOperand.value.type === 'list') {
                             const names = namesOperand.value.value.filter((v) => v.type === 'string').map((v) => v.value);
                             if (names.length > 0) {
-                                traits.push({ type: `AllTypesMatch<[${names.map((n) => `'${n}'`).join(', ')}]>` });
+                                const traitType = `AllTypesMatch<[${names.map((n) => `'${n}'`).join(', ')}]>`;
+                                if (traits.every((t) => t.type !== traitType)) {
+                                    traits.push({ type: traitType });
+                                }
                             }
                         }
                     }
@@ -734,20 +761,75 @@ const schema = async () => {
                             const to = getStringValue(operands[2]);
                             const transformer = getStringValue(operands[3]);
                             if (from && to && transformer) {
-                                traits.push({ type: `TypesMatchWith<'${from}', '${to}', '${transformer}'>` });
+                                const traitType = `TypesMatchWith<'${from}', '${to}', '${transformer}'>`;
+                                if (traits.every((t) => t.type !== traitType)) {
+                                    traits.push({ type: traitType });
+                                }
                             }
                         }
                     }
-                    // Extract AttrSizedOperandSegments trait
-                    if ((traitName === 'AttrSizedOperandSegments' || traitDag === 'AttrSizedOperandSegments') &&
-                        traits.every((t) => t.type !== 'AttrSizedOperandSegments')) {
+                    // Handle classes that inherit from TypesMatchWith (e.g., PointeeTypeMatchTrait)
+                    if (traitDag && traitDag !== 'TypesMatchWith' && trait.value && trait.value.operands) {
+                        const traitClass = parser.getClass(traitDag);
+                        if (traitClass) {
+                            // Check if this class inherits from TypesMatchWith
+                            for (const classParent of traitClass.parents || []) {
+                                if (classParent.name === 'TypesMatchWith' && classParent.args && classParent.args.length >= 4) {
+                                    // Build template bindings from trait operands to class template args
+                                    const bindings = new Map();
+                                    for (let i = 0; i < traitClass.templateArgs.length && i < trait.value.operands.length; i++) {
+                                        const paramName = traitClass.templateArgs[i].name;
+                                        const argValue = trait.value.operands[i];
+                                        if (argValue && argValue.value) {
+                                            bindings.set(paramName, argValue.value.type === 'string' ? argValue.value.value : argValue.value);
+                                        }
+                                    }
+                                    // Extract from, to, transformer from TypesMatchWith parent args (indices 1, 2, 3)
+                                    const resolveArg = (arg) => {
+                                        if (!arg) {
+                                            return null;
+                                        }
+                                        if (arg.type === 'string' || arg.type === 'code') {
+                                            return arg.value;
+                                        }
+                                        if (arg.type === 'def' && typeof arg.value === 'string') {
+                                            // Check if it's a template parameter reference
+                                            return bindings.has(arg.value) ? bindings.get(arg.value) : arg.value;
+                                        }
+                                        return null;
+                                    };
+                                    const from = resolveArg(classParent.args[1]);
+                                    const to = resolveArg(classParent.args[2]);
+                                    const transformer = resolveArg(classParent.args[3]);
+                                    if (from && to && transformer) {
+                                        const traitType = `TypesMatchWith<'${from}', '${to}', '${transformer}'>`;
+                                        if (traits.every((t) => t.type !== traitType)) {
+                                            traits.push({ type: traitType });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ((traitName === 'AttrSizedOperandSegments' || traitDag === 'AttrSizedOperandSegments') && traits.every((t) => t.type !== 'AttrSizedOperandSegments')) {
                         traits.push({ type: 'AttrSizedOperandSegments' });
                     }
-                    // Extract IsolatedFromAbove trait
+                    if ((traitName === 'SameOperandsAndResultType' || traitDag === 'SameOperandsAndResultType') && traits.every((t) => t.type !== 'SameOperandsAndResultType')) {
+                        traits.push({ type: 'SameOperandsAndResultType' });
+                    }
+                    if (traitName === 'TensorRTInferTensorResultTypes' && traits.every((t) => t.type !== 'SameOperandsAndResultType')) {
+                        traits.push({ type: 'SameOperandsAndResultType' });
+                    }
                     if (traitName === 'IsolatedFromAbove' && traits.every((trait) => trait.type !== 'IsolatedFromAbove')) {
                         traits.push({ type: 'IsolatedFromAbove' });
                     }
-                    // Extract defaultDialect from OpAsmOpInterface
+                    if ((traitName === 'FirstAttrDerivedResultType' || traitDag === 'FirstAttrDerivedResultType') && traits.every((t) => t.type !== 'FirstAttrDerivedResultType')) {
+                        traits.push({ type: 'FirstAttrDerivedResultType' });
+                    }
+                    if ((traitName === 'InferTypeOpInterface' || traitName === 'InferTypeOpAdaptor') &&
+                        traits.every((trait) => trait.type !== 'InferTypeOpInterface')) {
+                        traits.push({ type: 'InferTypeOpInterface' });
+                    }
                     if (traitName === 'OpAsmOpInterface' || traitDag === 'DeclareOpInterfaceMethods') {
                         if (traitDag === 'DeclareOpInterfaceMethods' && trait.value && trait.value.operands) {
                             if (trait.value.operands.some((operand) => operand.value && operand.value.type === 'list' && operand.value.value.some((method) => method.type === 'string' && method.value === 'getDefaultDialect'))) {
@@ -775,14 +857,30 @@ const schema = async () => {
                     continue;
                 }
                 visited.add(parent.name);
-                // Extract traits from parent args
-                const possibleTraitArgs = parent.args && parent.args.length >= 2 ? [parent.args[1], parent.args[2]] : [];
-                for (const traitsArg of possibleTraitArgs) {
-                    extractTraitsFromList(traitsArg);
+                // Extract traits from parent args (check all args as traits can be at different positions)
+                if (parent.args) {
+                    for (const traitsArg of parent.args) {
+                        extractTraitsFromList(traitsArg);
+                    }
                 }
                 // Recursively look at parent class definition
                 const parentClass = parser.getClass(parent.name);
                 if (parentClass && parentClass.parents) {
+                    // Also extract traits from the parent class's own parent args
+                    // This handles cases like Linalg_RelayoutOp which defines TypesMatchWith
+                    // in its own inheritance from Op, not in args passed by children
+                    for (const classParent of parentClass.parents) {
+                        // Look for Op parent which typically has traits in args[2]
+                        if (classParent.name === 'Op' && classParent.args && classParent.args.length >= 3) {
+                            extractTraitsFromList(classParent.args[2]);
+                        }
+                        // Also check args that might contain traits (e.g., listconcat results)
+                        if (classParent.args) {
+                            for (const arg of classParent.args) {
+                                extractTraitsFromList(arg);
+                            }
+                        }
+                    }
                     extractTraitsFromParents(parentClass.parents, visited);
                 }
             }
@@ -821,11 +919,45 @@ const schema = async () => {
 const test = async (pattern) => {
     pattern = pattern || './**/*.mlir';
     const errorTotals = new Map();
-    const filesByError = new Map();
-    const fileErrorDetails = new Map();
     let currentFile = null;
+    const fileErrors = new Map(); // file -> [error lines]
+    const allFiles = new Set();
+    await new Promise((resolve, reject) => {
+        const cmd = 'node';
+        const args = ['--max-old-space-size=8192', './test/models.js', 'continue', pattern];
+        const proc = child_process.spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        const stdout = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
+        const stderr = readline.createInterface({ input: proc.stderr, crlfDelay: Infinity });
+        const processLine = (line) => {
+            writeLine(line);
+            const stripped = line.trim();
+            if (!stripped) {
+                return;
+            }
+            if (stripped.startsWith('third_party/')) {
+                currentFile = stripped;
+                allFiles.add(currentFile);
+                return;
+            }
+            if (currentFile) {
+                if (/^\s*\d+\s*\/\s*\d+\s*=\s*[\d.]+%\s*$/.test(stripped)) {
+                    return;
+                }
+                if (!fileErrors.has(currentFile)) {
+                    fileErrors.set(currentFile, []);
+                }
+                fileErrors.get(currentFile).push(stripped);
+            }
+        };
+        stdout.on('line', processLine);
+        stderr.on('line', processLine);
+        proc.on('error', (error) => reject(new Error(`Failed to start process: ${error.message}`)));
+        proc.on('close', resolve);
+    });
     const validFiles = new Set();
     const invalidFiles = new Set([
+        'third_party/source/mlir/ensemble-compilation/tests/benchmarks/quantum_volume.mlir',
+        'third_party/source/mlir/ensemble-compilation/tests/ensemble_gate_distribution.mlir',
         'third_party/source/mlir/iree/compiler/src/iree/compiler/Codegen/Dialect/Codegen/IR/test/lowering_config_attr.mlir',
         'third_party/source/mlir/iree/samples/compiler_plugins/simple_io_sample/test/print.mlir',
         'third_party/source/mlir/lltz/mlir/dialect/irdl/michelson.irdl.mlir',
@@ -857,6 +989,7 @@ const test = async (pattern) => {
         'third_party/source/mlir/llvm-project/mlir/test/IR/dynamic.mlir',
         'third_party/source/mlir/llvm-project/mlir/test/IR/invalid-unregistered.mlir',
         'third_party/source/mlir/llvm-project/mlir/test/IR/parser.mlir',
+        'third_party/source/mlir/llvm-project/mlir/test/IR/parser-string-literal-comment.mlir',
         'third_party/source/mlir/llvm-project/mlir/test/IR/zero_whitespace.mlir',
         'third_party/source/mlir/llvm-project/mlir/test/mlir-tblgen/attr-or-type-format.mlir',
         'third_party/source/mlir/mlir-dace/design/mlir/map.mlir',
@@ -883,6 +1016,7 @@ const test = async (pattern) => {
         'third_party/source/mlir/tensorflow/tensorflow/compiler/mlir/tensorflow/tests/tf_executor_ops_invalid.mlir',
         'third_party/source/mlir/tensorflow/tensorflow/compiler/mlir/tfr/tests/ops.mlir',
         'third_party/source/mlir/xla/xla/hlo/translate/hlo_to_mhlo/tests/import_bounded_dynamism_stablehlo.mlir',
+        'third_party/source/mlir/xla/xla/mlir_hlo/tests/Dialect/mhlo/ops.mlir',
         'third_party/source/mlir/xla/xla/mlir_hlo/tests/Dialect/mhlo/verifier_reduce_op.mlir',
         'third_party/source/tensorflow/tensorflow/compiler/mlir/quantization/tensorflow/passes/quantized_function_library_tf_drq.mlir',
         'third_party/source/tensorflow/tensorflow/compiler/mlir/quantization/tensorflow/passes/quantized_function_library_uniform_quantized.mlir',
@@ -892,100 +1026,90 @@ const test = async (pattern) => {
         'third_party/source/tensorflow/tensorflow/compiler/mlir/tensorflow/tests/tf_executor_ops_invalid.mlir',
         'third_party/source/tensorflow/tensorflow/compiler/mlir/tfr/tests/ops.mlir',
         'third_party/source/tensorflow/third_party/xla/xla/hlo/translate/hlo_to_mhlo/tests/import_bounded_dynamism_stablehlo.mlir',
+        'third_party/source/tensorflow/third_party/xla/xla/mlir_hlo/tests/Dialect/mhlo/ops.mlir',
         'third_party/source/tensorflow/third_party/xla/xla/mlir_hlo/tests/Dialect/mhlo/verifier_reduce_op.mlir',
         'third_party/test/mlir/sample.mlir',
     ]);
-    return new Promise((resolve, reject) => {
-        const cmd = 'node';
-        const args = ['--max-old-space-size=8192', './test/models.js', 'continue', pattern];
-        const process = child_process.spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-        const stdout = readline.createInterface({ input: process.stdout, crlfDelay: Infinity });
-        const stderr = readline.createInterface({ input: process.stderr, crlfDelay: Infinity });
-        const processLine = (line) => {
-            writeLine(line);
-            const stripped = line.trim();
-            if (!stripped) {
-                return;
-            }
-            if (stripped.startsWith('third_party/')) {
-                currentFile = stripped;
-                if (stripped.toLowerCase().includes('invalid') || stripped.startsWith('third_party/source/mlir/mlir-dace/design')) {
-                    invalidFiles.add(currentFile);
-                } else {
-                    validFiles.add(currentFile);
-                }
-                return;
-            }
-            if (currentFile && invalidFiles.has(currentFile)) {
-                return;
-            }
-            if (currentFile && !invalidFiles.has(currentFile)) {
-                // Skip summary lines (e.g., "123 / 456 = 78.9%")
-                if (/^\s*\d+\s*\/\s*\d+\s*=\s*[\d.]+%\s*$/.test(stripped)) {
-                    return;
-                }
-                // Normalize error message
-                const key = stripped.split(' at ', 1)[0].trim().replace(/\.$/, '').trim();
-                if (key) {
-                    errorTotals.set(key, (errorTotals.get(key) || 0) + 1);
-                    if (!filesByError.has(key)) {
-                        filesByError.set(key, new Map());
-                    }
-                    const fileCounts = filesByError.get(key);
-                    fileCounts.set(currentFile, (fileCounts.get(currentFile) || 0) + 1);
-                    if (!fileErrorDetails.has(key)) {
-                        fileErrorDetails.set(key, new Map());
-                    }
-                    const details = fileErrorDetails.get(key);
-                    if (!details.has(currentFile)) {
-                        details.set(currentFile, []);
-                    }
-                    details.get(currentFile).push(stripped);
-                }
-            }
-        };
-        stdout.on('line', processLine);
-        stderr.on('line', processLine);
-        process.on('error', (error) => {
-            reject(new Error(`Failed to start process: ${error.message}`));
-        });
-        process.on('close', (/* code */) => {
-            const totalValid = validFiles.size;
-            const filesWithErrors = new Set();
-            for (const [, fileCounts] of filesByError) {
-                for (const file of fileCounts.keys()) {
-                    filesWithErrors.add(file);
-                }
-            }
-            writeLine('');
-            writeLine('-'.repeat(75));
-            if (errorTotals.size > 0) {
-                const sortedErrors = Array.from(errorTotals.entries()).sort((a, b) => b[1] - a[1]).slice(0, 100);
-                for (const [err, cnt] of sortedErrors) {
-                    const fileCounts = filesByError.get(err);
-                    const topFiles = Array.from(fileCounts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 100);
-                    writeLine(`${cnt}  |  ${err}`);
-                    for (const [file,] of topFiles) {
-                        writeLine(`  ${file}`);
-                        const details = fileErrorDetails.get(err).get(file);
-                        for (const specificError of details) {
-                            writeLine(`    ${specificError}`);
-                        }
-                    }
-                    writeLine('');
-                }
-            }
-            if (totalValid > 0) {
-                const succeeded = totalValid - filesWithErrors.size;
-                const percentage = (succeeded * 100.0) / totalValid;
-                writeLine(`  ${succeeded} / ${totalValid} =  ${percentage.toPrecision(6)}%  - skipped ${invalidFiles.size} files`);
+    const readRunHeader = async (filePath) => {
+        const handle = await fs.open(filePath, 'r');
+        const buffer = Buffer.alloc(256);
+        await handle.read(buffer, 0, 256, 0);
+        await handle.close();
+        const content = buffer.toString('utf-8').split('\n')[0];
+        return content.startsWith('// RUN:') ? content : null;
+    };
+    for (const file of allFiles) {
+        if (file.toLowerCase().includes('invalid')) {
+            invalidFiles.add(file);
+        } else if (file.startsWith('third_party/source/mlir/mlir-dace/design')) {
+            invalidFiles.add(file);
+        } else {
+            // eslint-disable-next-line no-await-in-loop
+            const run = await readRunHeader(file);
+            if (run?.includes('mlir-translate --import-wasm')) {
+                invalidFiles.add(file);
             } else {
-                writeLine('  No valid files processed');
+                validFiles.add(file);
+            }
+        }
+    }
+    const filesByError = new Map();
+    const fileErrorDetails = new Map();
+    for (const [file, errors] of fileErrors) {
+        if (invalidFiles.has(file)) {
+            continue;
+        }
+        for (const error of errors) {
+            const key = error.split(' at ', 1)[0].trim().replace(/\.$/, '').trim();
+            if (key) {
+                errorTotals.set(key, (errorTotals.get(key) || 0) + 1);
+                if (!filesByError.has(key)) {
+                    filesByError.set(key, new Map());
+                }
+                filesByError.get(key).set(file, (filesByError.get(key).get(file) || 0) + 1);
+                if (!fileErrorDetails.has(key)) {
+                    fileErrorDetails.set(key, new Map());
+                }
+                if (!fileErrorDetails.get(key).has(file)) {
+                    fileErrorDetails.get(key).set(file, []);
+                }
+                fileErrorDetails.get(key).get(file).push(error);
+            }
+        }
+    }
+    const totalValid = validFiles.size;
+    const filesWithErrors = new Set();
+    for (const [, fileCounts] of filesByError) {
+        for (const file of fileCounts.keys()) {
+            filesWithErrors.add(file);
+        }
+    }
+    writeLine('');
+    writeLine('-'.repeat(75));
+    if (errorTotals.size > 0) {
+        const sortedErrors = Array.from(errorTotals.entries()).sort((a, b) => b[1] - a[1]).slice(0, 100);
+        for (const [err, cnt] of sortedErrors) {
+            const fileCounts = filesByError.get(err);
+            const topFiles = Array.from(fileCounts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 100);
+            writeLine(`${cnt}  |  ${err}`);
+            for (const [file,] of topFiles) {
+                writeLine(`  ${file}`);
+                const details = fileErrorDetails.get(err).get(file);
+                for (const specificError of details) {
+                    writeLine(`    ${specificError}`);
+                }
             }
             writeLine('');
-            resolve();
-        });
-    });
+        }
+    }
+    if (totalValid > 0) {
+        const succeeded = totalValid - filesWithErrors.size;
+        const percentage = (succeeded * 100.0) / totalValid;
+        writeLine(`  ${succeeded} / ${totalValid} =  ${percentage.toPrecision(6)}%  - skipped ${invalidFiles.size} files`);
+    } else {
+        writeLine('  No valid files processed');
+    }
+    writeLine('');
 };
 
 const main = async () => {
