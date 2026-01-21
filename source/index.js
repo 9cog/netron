@@ -40,7 +40,7 @@ window.exports.require = function(id, callback) {
 window.exports.preload = function(callback) {
     var modules = [
         ['view'],
-        ['json', 'xml', 'protobuf', 'hdf5', 'grapher', 'browser'],
+        ['json', 'xml', 'protobuf', 'hdf5', 'grapher', 'browser', 'integration'],
         ['base', 'text', 'flatbuffers', 'flexbuffers', 'zip',  'tar', 'python']
     ];
     var next = function() {
